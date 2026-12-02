@@ -38,10 +38,12 @@ autoconfig controller 已部署到 namespace「{{ .Release.Namespace }}」。
   `helm upgrade` 不更新 crds/ 目录,而「APIConsumer 这个 kind 服务不服务」是 controller
   启动时判定一次的。漏了这一步 = 没人写 key-auth 的 defaultConfig.consumers,
   配上不再渲染该字段的网关 chart,就是该网关所有路由对所有调用方 401/403。
+  0.5.1 起 ModelFleet 成员必填 backend.serviceRef("<namespace>/<serviceId>"):已有的
+  ModelFleet 先给每个成员补上,再做下面的第 2 步。
     helm pull <repo>/autoconfig --version <ver> --untar      # 1) 取到 crds/
     kubectl apply --server-side --force-conflicts \
       -f autoconfig/crds/                                    # 2) 先装 CRD
-    kubectl explain modelfleet.spec.gateway.streamGuard      # 3) 确认 CRD 真升上去了
+    kubectl explain modelfleet.spec.members.backend.serviceRef  # 3) 确认 CRD 真升上去了
     helm upgrade {{ .Release.Name }} <repo>/autoconfig -n {{ .Release.Namespace }}  # 4) 再升级
   `--force-conflicts` 不能省:crds/ 第一次是 helm 装的,`.spec.versions` 归它的 field
   manager,不带这个 flag 第 2 步会 `conflict with "helm"` 直接失败。失败了还接着做第 4 步,
