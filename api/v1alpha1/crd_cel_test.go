@@ -11,6 +11,7 @@ import (
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
 	celschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel"
+	apiextvalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -30,6 +31,16 @@ import (
 // fleetValidator builds the API server's CEL validator plus the structural schema, from the
 // CRD this repository ships.
 func fleetValidator(t *testing.T) (*celschema.Validator, *structuralschema.Structural) {
+	t.Helper()
+	ss, err := structuralschema.NewStructural(fleetSchema(t))
+	if err != nil {
+		t.Fatalf("structural schema: %v", err)
+	}
+	return celschema.NewValidator(ss, true, celconfig.PerCallLimit), ss
+}
+
+// fleetSchema is the ModelFleet openAPIV3Schema of the CRD this repository ships.
+func fleetSchema(t *testing.T) *apiext.JSONSchemaProps {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	apiextinstall.Install(scheme)
@@ -62,11 +73,23 @@ func fleetValidator(t *testing.T) (*celschema.Validator, *structuralschema.Struc
 	if props == nil {
 		t.Fatalf("no schema for version %s", GroupVersion.Version)
 	}
-	ss, err := structuralschema.NewStructural(props)
+	return props
+}
+
+// validateSchema runs the OpenAPI part of the schema (required, pattern, maxLength), which
+// validate does not: the CEL validator only evaluates x-kubernetes-validations rules.
+func validateSchema(t *testing.T, obj map[string]any) string {
+	t.Helper()
+	sv, _, err := apiextvalidation.NewSchemaValidator(fleetSchema(t))
 	if err != nil {
-		t.Fatalf("structural schema: %v", err)
+		t.Fatal(err)
 	}
-	return celschema.NewValidator(ss, true, celconfig.PerCallLimit), ss
+	errs := apiextvalidation.ValidateCustomResource(field.NewPath(""), obj, sv)
+	msgs := make([]string, 0, len(errs))
+	for _, e := range errs {
+		msgs = append(msgs, e.Error())
+	}
+	return strings.Join(msgs, "; ")
 }
 
 // validate runs both the CEL rules and reports their errors, as the API server would on a
@@ -99,7 +122,7 @@ func fleetObj() map[string]any {
 				map[string]any{
 					"name":     "h100",
 					"hardware": map[string]any{"vendor": "nvidia", "model": "H100", "replicas": int64(2)},
-					"backend":  map[string]any{"modelRouteRef": "glm-53-h100"},
+					"backend":  map[string]any{"modelRouteRef": "glm-53-h100", "serviceRef": "llm-route/glm-53-h100"},
 				},
 			},
 		},
@@ -110,6 +133,35 @@ func TestCELBaselineIsAccepted(t *testing.T) {
 	val, ss := fleetValidator(t)
 	if msg := validate(t, val, ss, fleetObj()); msg != "" {
 		t.Fatalf("the baseline object was rejected, so every other case here is meaningless: %s", msg)
+	}
+}
+
+// serviceRef is decision-gen's only way to resolve a member to its LLMSLORequirement and
+// workload, so a member without it, or with a bare name that would silently be read in the
+// wrong namespace, is refused at apply time.
+func TestSchemaServiceRefIsRequiredAndNamespaced(t *testing.T) {
+	if msg := validateSchema(t, fleetObj()); msg != "" {
+		t.Fatalf("the baseline object was rejected by the schema: %s", msg)
+	}
+	backend := func(o map[string]any) map[string]any {
+		return o["spec"].(map[string]any)["members"].([]any)[0].(map[string]any)["backend"].(map[string]any)
+	}
+	o := fleetObj()
+	delete(backend(o), "serviceRef")
+	if msg := validateSchema(t, o); !strings.Contains(msg, "serviceRef") {
+		t.Fatalf("a member without serviceRef was not refused for it: %q", msg)
+	}
+	for _, bad := range []string{"", "glm-53-h100", "/glm-53-h100", "llm-route/", "a/b/c", "Llm-route/x", "llm-route/x-"} {
+		o := fleetObj()
+		backend(o)["serviceRef"] = bad
+		if msg := validateSchema(t, o); !strings.Contains(msg, "serviceRef") {
+			t.Fatalf("serviceRef %q was not refused: %q", bad, msg)
+		}
+	}
+	o = fleetObj()
+	backend(o)["serviceRef"] = "llm-route/glm.5-3"
+	if msg := validateSchema(t, o); msg != "" {
+		t.Fatalf("a valid serviceRef was rejected: %s", msg)
 	}
 }
 

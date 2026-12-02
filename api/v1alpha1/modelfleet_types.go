@@ -42,6 +42,14 @@ type MemberBackend struct {
 	// fleet's namespace - the member's own namespace says nothing about it either way.
 	// +kubebuilder:validation:MinLength=1
 	ModelRouteRef string `json:"modelRouteRef"`
+	// ServiceRef: "<namespace>/<serviceId>" of the service behind this member — the key of its
+	// LLMSLORequirement and workload. Written by the console; read by decision-gen to resolve the
+	// member without reading ModelRoutes. Both parts required. Only the serviceId may contain
+	// dots: a namespace is a DNS-1123 label, a serviceId may be a dotted release name (glm.5-3).
+	// +required
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
+	ServiceRef string `json:"serviceRef"`
 }
 
 // FleetMember is one hardware type's service inside the fleet. Written by the console.
