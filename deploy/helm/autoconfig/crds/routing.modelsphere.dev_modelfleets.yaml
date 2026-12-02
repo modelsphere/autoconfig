@@ -275,6 +275,7 @@ spec:
                           type: string
                       required:
                       - modelRouteRef
+                      - serviceRef
                       type: object
                     disabled:
                       description: |-

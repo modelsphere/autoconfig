@@ -116,9 +116,9 @@ func fleetFixture() *routingv1.ModelFleet {
 			},
 			Members: []routingv1.FleetMember{
 				{Name: "h100", Hardware: routingv1.Hardware{Vendor: "nvidia", Model: "H100", Replicas: 2},
-					Backend: routingv1.MemberBackend{ModelRouteRef: "glm-53-h100"}},
+					Backend: routingv1.MemberBackend{ModelRouteRef: "glm-53-h100", ServiceRef: "llm-route/glm-53-h100"}},
 				{Name: "ascend", Hardware: routingv1.Hardware{Vendor: "huawei", Model: "910B4", Replicas: 1},
-					Backend: routingv1.MemberBackend{ModelRouteRef: "glm-53-ascend"}},
+					Backend: routingv1.MemberBackend{ModelRouteRef: "glm-53-ascend", ServiceRef: "llm-route/glm-53-ascend"}},
 			},
 			TrafficPolicy: &routingv1.TrafficPolicy{
 				Revision: 42,
@@ -2088,7 +2088,7 @@ func TestFleetWeightsRenormaliseWithinEachTier(t *testing.T) {
 	f.Spec.Members = append(f.Spec.Members, routingv1.FleetMember{
 		Name:     "rtx6000d",
 		Hardware: routingv1.Hardware{Vendor: "nvidia", Model: "RTX6000D", Replicas: 1},
-		Backend:  routingv1.MemberBackend{ModelRouteRef: "glm-53-6000d"},
+		Backend:  routingv1.MemberBackend{ModelRouteRef: "glm-53-6000d", ServiceRef: "llm-route/glm-53-6000d"},
 	})
 	f.Spec.TrafficPolicy.Members = []routingv1.PolicyMember{
 		{Name: "h100", Tier: 0, Weight: 3},

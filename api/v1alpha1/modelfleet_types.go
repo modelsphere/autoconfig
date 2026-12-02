@@ -45,10 +45,10 @@ type MemberBackend struct {
 	// ServiceRef: "<namespace>/<serviceId>" of the service behind this member — the key of its
 	// LLMSLORequirement and workload. Written by the console; read by decision-gen to resolve the
 	// member without reading ModelRoutes. Both parts required.
-	// +optional
+	// +required
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
-	ServiceRef string `json:"serviceRef,omitempty"`
+	ServiceRef string `json:"serviceRef"`
 }
 
 // FleetMember is one hardware type's service inside the fleet. Written by the console.

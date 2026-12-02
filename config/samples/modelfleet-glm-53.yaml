@@ -46,16 +46,16 @@ spec:
   members:
   - name: h100                  # = backend id in the decision table and the metric label
     hardware: {vendor: nvidia, model: H100, replicas: 2}
-    backend: {modelRouteRef: glm-53-h100}     # path prefix is read from the ModelRoute
+    backend: {modelRouteRef: glm-53-h100, serviceRef: llm-route/glm-53-h100}     # path prefix is read from the ModelRoute
   - name: ascend
     hardware: {vendor: huawei, model: 910B4, replicas: 1}
-    backend: {modelRouteRef: glm-53-ascend}
+    backend: {modelRouteRef: glm-53-ascend, serviceRef: llm-route/glm-53-ascend}
   # disabled: true 是人工摘除开关(优先于 trafficPolicy,decision-gen 算不回来)。
   # 摘的时候用自己的 field manager:
   #   kubectl apply --server-side --field-manager=ops-<谁> -f -
   - name: rtx6000d
     hardware: {vendor: nvidia, model: RTX6000D, replicas: 1}
-    backend: {modelRouteRef: glm-53-6000d}
+    backend: {modelRouteRef: glm-53-6000d, serviceRef: llm-route/glm-53-6000d}
 
   # ---- written by decision-gen ----
   # tier: lower is preferred; a higher tier is only reached when every lower one overflows
