@@ -44,7 +44,8 @@ type MemberBackend struct {
 	ModelRouteRef string `json:"modelRouteRef"`
 	// ServiceRef: "<namespace>/<serviceId>" of the service behind this member — the key of its
 	// LLMSLORequirement and workload. Written by the console; read by decision-gen to resolve the
-	// member without reading ModelRoutes. Both parts required.
+	// member without reading ModelRoutes. Both parts required. Only the serviceId may contain
+	// dots: a namespace is a DNS-1123 label, a serviceId may be a dotted release name (glm.5-3).
 	// +required
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
