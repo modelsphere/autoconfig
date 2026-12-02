@@ -138,21 +138,7 @@ func Run(watchPaths []string, procMatch, sockDir string) error {
 	log.Printf("[reload] watching %s -> SIGHUP process matching %q", strings.Join(dirs, ", "), procMatch)
 
 	var timer *time.Timer
-	trigger := func() {
-		if sockDir != "" {
-			cleanupOrphanSockets(sockDir, confDir) // reload 前清孤儿 socket(见 sockDir 注释)
-		}
-		pid := findPID(procMatch)
-		if pid <= 0 {
-			log.Printf("[reload] process %q not found (skip SIGHUP)", procMatch)
-			return
-		}
-		if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {
-			log.Printf("[reload] SIGHUP pid %d failed: %v", pid, err)
-			return
-		}
-		log.Printf("[reload] config changed -> SIGHUP pid %d (%s)", pid, procMatch)
-	}
+	trigger := func() { TriggerOnce(procMatch, sockDir, confDir) }
 	for {
 		select {
 		case <-w.Events:
@@ -164,6 +150,26 @@ func Run(watchPaths []string, procMatch, sockDir string) error {
 			log.Printf("[reload] watch error: %v", err)
 		}
 	}
+}
+
+// TriggerOnce performs one reload cycle: optional orphan-socket cleanup (when sockDir is set,
+// scanning the confDir for `listen unix:` references), then SIGHUP to the process whose argv[0]
+// matches procMatch. Shared by the fsnotify mode (Run) and the k8s-watch mode (RunK8sWatch) so
+// both signal paths behave identically.
+func TriggerOnce(procMatch, sockDir, confDir string) {
+	if sockDir != "" {
+		cleanupOrphanSockets(sockDir, confDir) // reload 前清孤儿 socket(见 sockDir 注释)
+	}
+	pid := findPID(procMatch)
+	if pid <= 0 {
+		log.Printf("[reload] process %q not found (skip SIGHUP)", procMatch)
+		return
+	}
+	if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {
+		log.Printf("[reload] SIGHUP pid %d failed: %v", pid, err)
+		return
+	}
+	log.Printf("[reload] config changed -> SIGHUP pid %d (%s)", pid, procMatch)
 }
 
 // findPID scans /proc for a process whose **argv[0]** matches match —— 只比进程标识(argv[0]),
