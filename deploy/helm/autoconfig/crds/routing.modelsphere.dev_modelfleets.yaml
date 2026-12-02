@@ -265,6 +265,14 @@ spec:
                             fleet's namespace - the member's own namespace says nothing about it either way.
                           minLength: 1
                           type: string
+                        serviceRef:
+                          description: |-
+                            ServiceRef: "<namespace>/<serviceId>" of the service behind this member — the key of its
+                            LLMSLORequirement and workload. Written by the console; read by decision-gen to resolve the
+                            member without reading ModelRoutes. Both parts required.
+                          maxLength: 253
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                          type: string
                       required:
                       - modelRouteRef
                       type: object
