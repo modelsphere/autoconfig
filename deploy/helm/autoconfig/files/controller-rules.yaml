@@ -21,7 +21,6 @@
   - ""
   resources:
   - nodes
-  - services
   verbs:
   - get
   - list
@@ -39,6 +38,17 @@
   - secrets
   verbs:
   - get
+- apiGroups:
+  - ""
+  resources:
+  - services
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - coordination.k8s.io
   resources:

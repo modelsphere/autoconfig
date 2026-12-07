@@ -1,0 +1,230 @@
+package sink
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"sort"
+)
+
+// Per-consumer model bindings (APIConsumer.spec.models), resolved for one gateway.
+//
+// A binding says "when this consumer sends model N, it means fleet F". Two consumers can bind
+// one name to different fleets, so a bound name that is not a fleet's own modelName gets a
+// route of its own (a "name route"): key-auth on it allows every consumer bound to the name,
+// and the model-binding plugin then sends each one to its fleet's "bound" route. A binding
+// whose name IS the fleet's own modelName needs no name route: the consumer simply joins the
+// allow list of the fleet's direct route.
+//
+// This file is the pure part: from the objects to a plan. Both reconcilers use it - the
+// fleet reconciler for its two allow lists, the name-route reconciler for everything else -
+// so they can never disagree about which binding is in effect.
+
+// Reasons a binding is refused. Each one means: not routed anywhere, ever.
+const (
+	BindingFleetNotFound      = "FleetNotFound"
+	BindingFleetOtherGateway  = "FleetOnAnotherGateway"
+	BindingFleetPublic        = "FleetIsPublic"
+	BindingNameIsAnotherFleet = "NameIsAnotherFleet"
+	BindingConsumerConflict   = "ConsumerNameConflict"
+)
+
+// BindingConsumer is one APIConsumer of the gateway.
+type BindingConsumer struct {
+	// Key identifies the object ("namespace/name"); verdicts are keyed by it.
+	Key string
+	// Namespace: where the consumer's fleets must be.
+	Namespace string
+	// Consumer is the key-auth consumer name (spec.consumerName, defaulted).
+	Consumer string
+	Models   []BindingSpec
+}
+
+// BindingSpec is one spec.models entry.
+type BindingSpec struct {
+	Name  string
+	Fleet string
+}
+
+// BindingFleet is one ModelFleet, on any gateway (a binding to a fleet on another gateway is
+// refused, not silently ignored).
+type BindingFleet struct {
+	Namespace string
+	Name      string
+	ModelName string // effective, with the default expanded
+	GatewayNS string
+	Public    bool // authConsumers ["*"]
+}
+
+// Ref is how plans name a fleet: "namespace/name". It is also the value the model-binding
+// plugin puts into x-higress-llm-fleet, which the fleet's bound route matches.
+func (f BindingFleet) Ref() string { return f.Namespace + "/" + f.Name }
+
+// BindingVerdict says whether one binding is in effect.
+type BindingVerdict struct {
+	Name     string
+	Fleet    string
+	Accepted bool
+	Reason   string
+	Message  string
+}
+
+// BindingPlan is everything the gateway needs for the bindings of one gateway namespace.
+type BindingPlan struct {
+	// Verdicts, per BindingConsumer.Key, in spec order.
+	Verdicts map[string][]BindingVerdict
+	// NameRoutes: for each bound name that is no fleet's modelName, consumer -> fleet ref.
+	NameRoutes map[string]map[string]string
+	// ByModelName: fleet ref -> consumers (sorted) that bound the fleet's own modelName to
+	// it. They join the allow list of the fleet's direct route.
+	ByModelName map[string][]string
+	// Bound: fleet ref -> consumers (sorted) with an accepted binding under another name.
+	// They are the allow list of the fleet's bound route.
+	Bound map[string][]string
+	// WithModels: consumers that have bindings. authConsumers no longer applies to them.
+	WithModels map[string]bool
+}
+
+// PlanBindings resolves the bindings of every consumer on gatewayNS. consumers may include
+// consumers of other gateways; they are skipped by the caller, not here: pass only the
+// gateway's own. fleets should be every fleet the consumers could name.
+func PlanBindings(gatewayNS string, consumers []BindingConsumer, fleets []BindingFleet) BindingPlan {
+	plan := BindingPlan{
+		Verdicts:    map[string][]BindingVerdict{},
+		NameRoutes:  map[string]map[string]string{},
+		ByModelName: map[string][]string{},
+		Bound:       map[string][]string{},
+		WithModels:  map[string]bool{},
+	}
+	byRef := map[string]BindingFleet{}
+	// A fleet's own modelName, on this gateway, names that fleet for everyone.
+	nameOwner := map[string]string{}
+	for _, f := range fleets {
+		byRef[f.Ref()] = f
+		if f.GatewayNS == gatewayNS {
+			nameOwner[f.ModelName] = f.Ref()
+		}
+	}
+
+	// Deterministic: the same objects always give the same plan, so an unchanged cluster
+	// produces no writes.
+	sorted := append([]BindingConsumer(nil), consumers...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Key < sorted[j].Key })
+	claimed := map[string]string{} // consumer name -> object key that has it
+	byModel := map[string]map[string]bool{}
+	bound := map[string]map[string]bool{}
+
+	for _, c := range sorted {
+		if len(c.Models) == 0 {
+			continue
+		}
+		// Two objects claiming one consumer name: the consumer reconciler refuses the
+		// newcomer at key-auth too. Bindings follow one object only - never a merge, which
+		// would let one team's object decide where another team's traffic goes.
+		if other, dup := claimed[c.Consumer]; dup {
+			v := make([]BindingVerdict, 0, len(c.Models))
+			for _, m := range c.Models {
+				v = append(v, refuse(m, BindingConsumerConflict,
+					fmt.Sprintf("consumer name %q is also claimed by %s", c.Consumer, other)))
+			}
+			plan.Verdicts[c.Key] = v
+			continue
+		}
+		claimed[c.Consumer] = c.Key
+		plan.WithModels[c.Consumer] = true
+
+		verdicts := make([]BindingVerdict, 0, len(c.Models))
+		for _, m := range c.Models {
+			ref := c.Namespace + "/" + m.Fleet
+			f, ok := byRef[ref]
+			switch {
+			case !ok:
+				verdicts = append(verdicts, refuse(m, BindingFleetNotFound,
+					fmt.Sprintf("no ModelFleet %q in namespace %q", m.Fleet, c.Namespace)))
+				continue
+			case f.GatewayNS != gatewayNS:
+				verdicts = append(verdicts, refuse(m, BindingFleetOtherGateway,
+					fmt.Sprintf("fleet %s is on gateway %q, this consumer on %q", ref, f.GatewayNS, gatewayNS)))
+				continue
+			case f.Public:
+				verdicts = append(verdicts, refuse(m, BindingFleetPublic,
+					fmt.Sprintf("fleet %s is public (authConsumers [\"*\"]): its route has no "+
+						"authenticated caller to bind on; call it by its modelName %q", ref, f.ModelName)))
+				continue
+			}
+			if owner, taken := nameOwner[m.Name]; taken && owner != ref {
+				verdicts = append(verdicts, refuse(m, BindingNameIsAnotherFleet,
+					fmt.Sprintf("%q is the modelName of fleet %s; a fleet's own name means that "+
+						"fleet for every caller", m.Name, owner)))
+				continue
+			}
+			verdicts = append(verdicts, BindingVerdict{Name: m.Name, Fleet: m.Fleet, Accepted: true})
+			if m.Name == f.ModelName {
+				add(byModel, ref, c.Consumer)
+				continue
+			}
+			if plan.NameRoutes[m.Name] == nil {
+				plan.NameRoutes[m.Name] = map[string]string{}
+			}
+			plan.NameRoutes[m.Name][c.Consumer] = ref
+			add(bound, ref, c.Consumer)
+		}
+		plan.Verdicts[c.Key] = verdicts
+	}
+	plan.ByModelName = sortedSets(byModel)
+	plan.Bound = sortedSets(bound)
+	return plan
+}
+
+// DirectAllow is the allow list of a fleet's direct route: its authConsumers, minus the
+// consumers that have bindings (authConsumers no longer applies to them), plus the consumers
+// that bound the fleet's own modelName to it. Sorted.
+func (p BindingPlan) DirectAllow(fleetRef string, authConsumers []string) []string {
+	set := map[string]bool{}
+	for _, c := range authConsumers {
+		if !p.WithModels[c] {
+			set[c] = true
+		}
+	}
+	for _, c := range p.ByModelName[fleetRef] {
+		set[c] = true
+	}
+	out := make([]string, 0, len(set))
+	for c := range set {
+		out = append(out, c)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// NameRouteIngress is the Ingress name of a bound name's route. Model names may hold
+// characters an object name cannot ('/', ':', upper case), so the name is hashed; the Ingress
+// carries the name itself in an annotation.
+func NameRouteIngress(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return "llm-name-" + hex.EncodeToString(sum[:])[:16]
+}
+
+func refuse(m BindingSpec, reason, msg string) BindingVerdict {
+	return BindingVerdict{Name: m.Name, Fleet: m.Fleet, Reason: reason, Message: msg}
+}
+
+func add(sets map[string]map[string]bool, key, value string) {
+	if sets[key] == nil {
+		sets[key] = map[string]bool{}
+	}
+	sets[key][value] = true
+}
+
+func sortedSets(sets map[string]map[string]bool) map[string][]string {
+	out := make(map[string][]string, len(sets))
+	for k, set := range sets {
+		list := make([]string, 0, len(set))
+		for v := range set {
+			list = append(list, v)
+		}
+		sort.Strings(list)
+		out[k] = list
+	}
+	return out
+}

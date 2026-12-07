@@ -294,7 +294,8 @@ func RenderKeyAuth(consumers []string) *KeyAuthAllow {
 	return &KeyAuthAllow{Allow: out}
 }
 
-// AIProxy is the ai-proxy matchRule config: the credential the gateway presents to openresty.
+// AIProxy is the ai-proxy matchRule config: the credential the gateway presents to openresty,
+// and the model name it sends.
 type AIProxy struct {
 	Provider fleetProvider `json:"provider"`
 }
@@ -302,15 +303,26 @@ type AIProxy struct {
 type fleetProvider struct {
 	Type      string   `json:"type"`
 	APITokens []string `json:"apiTokens"`
+	// ModelMapping {"*": modelName}: whatever name the caller sent, the engine and
+	// ai-backend-router (which looks the request up by name) see the fleet's own. A request
+	// that matched the fleet's direct route already carries that name, so the mapping only
+	// changes requests that a per-consumer binding (APIConsumer.spec.models) sent here under
+	// another name.
+	ModelMapping map[string]string `json:"modelMapping,omitempty"`
 }
 
 // RenderAIProxy builds the upstream-auth config. The token comes from a Secret read by the
-// controller, never from the CR.
-func RenderAIProxy(apiToken string) (*AIProxy, error) {
+// controller, never from the CR. modelName, when set, becomes the name every request on the
+// route is sent upstream with.
+func RenderAIProxy(apiToken, modelName string) (*AIProxy, error) {
 	if strings.TrimSpace(apiToken) == "" {
 		return nil, fmt.Errorf("render ai-proxy: empty upstream api token")
 	}
-	return &AIProxy{Provider: fleetProvider{Type: "openai", APITokens: []string{apiToken}}}, nil
+	p := fleetProvider{Type: "openai", APITokens: []string{apiToken}}
+	if modelName != "" {
+		p.ModelMapping = map[string]string{"*": modelName}
+	}
+	return &AIProxy{Provider: p}, nil
 }
 
 // AIStatistics is the ai-statistics matchRule config: what to put in the access log.

@@ -42,10 +42,16 @@ func fleetValidator(t *testing.T) (*celschema.Validator, *structuralschema.Struc
 // fleetSchema is the ModelFleet openAPIV3Schema of the CRD this repository ships.
 func fleetSchema(t *testing.T) *apiext.JSONSchemaProps {
 	t.Helper()
+	return crdSchema(t, "routing.modelsphere.dev_modelfleets.yaml")
+}
+
+// crdSchema is the openAPIV3Schema of one CRD this repository ships.
+func crdSchema(t *testing.T, file string) *apiext.JSONSchemaProps {
+	t.Helper()
 	scheme := runtime.NewScheme()
 	apiextinstall.Install(scheme)
 
-	b, err := os.ReadFile("../../deploy/helm/autoconfig/crds/routing.modelsphere.dev_modelfleets.yaml")
+	b, err := os.ReadFile("../../deploy/helm/autoconfig/crds/" + file)
 	if err != nil {
 		t.Fatalf("read CRD: %v (run `make manifests`)", err)
 	}

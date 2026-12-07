@@ -118,6 +118,13 @@ type fleetPlugin struct {
 	// config renders this plugin's per-route config; returning nil means "no rule for this
 	// fleet", which removes any rule we previously wrote.
 	config func(*fleetRender) (any, error)
+	// bound: this entry is the rule for the fleet's BOUND route (reached through a
+	// per-consumer binding) rather than its direct one. Only key-auth has such an entry: its
+	// allow list differs per route, every other plugin's rule covers both routes.
+	bound bool
+	// directOnly: this entry's rule covers the direct route alone, because the bound route
+	// has an entry of its own (key-auth).
+	directOnly bool
 }
 
 // ModelFleetReconciler reconciles ModelFleet.
@@ -129,6 +136,11 @@ type ModelFleetReconciler struct {
 	// needing one key. Nil falls back to the cached client, which keeps the tests simple.
 	APIReader client.Reader
 	Scheme    *runtime.Scheme
+	// ConsumersServed: the APIConsumer CRD is installed, so per-consumer bindings
+	// (APIConsumer.spec.models) apply and are watched. False means authConsumers alone, as
+	// before bindings existed - and, importantly, no APIConsumer informer: a watch on a kind
+	// that is not served blocks the cache sync and crash-loops the whole manager.
+	ConsumersServed bool
 }
 
 // reader returns the uncached reader when one is wired up.
@@ -148,9 +160,19 @@ func (r *ModelFleetReconciler) reader() client.Reader {
 
 // fleetRender is everything the renderers need, resolved once per reconcile.
 type fleetRender struct {
-	fleet       *routingv1.ModelFleet
-	modelName   string
-	ingressRef  string // "ns/name", how a WasmPlugin match rule names our Ingress
+	fleet      *routingv1.ModelFleet
+	modelName  string
+	ingressRef string // "ns/name", how a WasmPlugin match rule names our Ingress
+	// boundIngressRef: the fleet's bound route ("ns/name"), reached only through a
+	// per-consumer binding. Always set, so a rule for it can be withdrawn even when the
+	// fleet no longer has the route.
+	boundIngressRef string
+	// hasBound: the fleet publishes a bound route. False for a public fleet: bindings to it
+	// are refused, because a public route carries no authenticated caller to bind on.
+	hasBound bool
+	// directAllow / boundAllow: key-auth's allow lists for the two routes, after bindings.
+	directAllow []string
+	boundAllow  []string
 	members     []sink.FleetMemberView
 	effective   map[string]int32
 	upstreamKey string
@@ -261,6 +283,22 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
 	}
 
+	// A fleet that is (now) public has no bound route. Take it down BEFORE the rules run:
+	// applyPluginRules withdraws the bound route's key-auth rule for a public fleet, and a
+	// live route without its key-auth rule is an open one - route first, rules after, as in
+	// every teardown here.
+	if !rend.hasBound {
+		gone, err := r.deleteIngressNamed(ctx, fleet.Namespace, boundIngressName(&fleet))
+		if err != nil {
+			r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionFalse,
+				"IngressError", fmt.Sprintf("take down the bound route of a public fleet: %v", err))
+			return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
+		}
+		if !gone {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+	}
+
 	// Plugin rules first, Ingress last. The Ingress is what makes the route reachable, so
 	// everything that guards it has to be in place before it exists: writing the Ingress
 	// first means that a failure half way through the plugins publishes a live route whose
@@ -320,7 +358,8 @@ func (r *ModelFleetReconciler) withdrawFromOldGatewayNamespace(ctx context.Conte
 	if old == "" || old == gatewayNamespace(rend.fleet) {
 		return nil
 	}
-	stale := &fleetRender{fleet: rend.fleet, ingressRef: rend.ingressRef, gatewayNS: old}
+	stale := &fleetRender{fleet: rend.fleet, ingressRef: rend.ingressRef,
+		boundIngressRef: rend.boundIngressRef, gatewayNS: old}
 	var errs []string
 	for _, p := range pluginsEverWritten(rend.fleet) {
 		if err := r.upsertMatchRule(ctx, stale, p, nil); err != nil && !isAbsent(err) {
@@ -484,9 +523,11 @@ func olderThan(a, b *routingv1.ModelFleet) bool {
 // resolve joins the CR's intent with the live state of each member's ModelRoute.
 func (r *ModelFleetReconciler) resolve(ctx context.Context, fleet *routingv1.ModelFleet) (*fleetRender, error) {
 	rend := &fleetRender{
-		fleet:      fleet,
-		modelName:  fleet.Spec.ModelName,
-		ingressRef: fleet.Namespace + "/" + ingressName(fleet),
+		fleet:           fleet,
+		modelName:       fleet.Spec.ModelName,
+		ingressRef:      fleet.Namespace + "/" + ingressName(fleet),
+		boundIngressRef: fleet.Namespace + "/" + boundIngressName(fleet),
+		hasBound:        !isPublicRoute(fleet),
 	}
 	if rend.modelName == "" {
 		rend.modelName = fleet.Name
@@ -523,6 +564,18 @@ func (r *ModelFleetReconciler) resolve(ctx context.Context, fleet *routingv1.Mod
 	if err := r.checkModelNameIsUnique(ctx, fleet, rend.modelName); err != nil {
 		return nil, err
 	}
+	// Who may call which route, after APIConsumer.spec.models: a consumer with bindings is
+	// on the direct route only if it bound this fleet's own name, and on the bound route if
+	// it bound the fleet under any other name.
+	var plan sink.BindingPlan
+	if r.ConsumersServed {
+		var err error
+		if plan, err = bindingPlan(ctx, r.Client, gatewayNamespace(fleet)); err != nil {
+			return nil, err
+		}
+	}
+	rend.directAllow = plan.DirectAllow(fleetRef(fleet), fleet.Spec.Gateway.AuthConsumers)
+	rend.boundAllow = append([]string{}, plan.Bound[fleetRef(fleet)]...)
 
 	policy := map[string]routingv1.PolicyMember{}
 	if p := fleet.Spec.TrafficPolicy; p != nil {
@@ -776,6 +829,22 @@ func (r *ModelFleetReconciler) checkAuth(ctx context.Context, fleet *routingv1.M
 // everything to openresty, and deliberately set no rewrite-path — the path is the router
 // plugin's to choose per member, and an Ingress-level rewrite would pin every member to one.
 func (r *ModelFleetReconciler) applyIngress(ctx context.Context, rend *fleetRender) error {
+	if err := r.writeIngress(ctx, rend, ingressName(rend.fleet), modelHeader, rend.modelName, "direct"); err != nil {
+		return err
+	}
+	if !rend.hasBound {
+		return nil
+	}
+	// The bound route: what model-binding sends a bound consumer to. Same backend, same
+	// rules; it matches the fleet header model-binding sets, never a client's model name.
+	// Written after the direct one and after every rule (applyPluginRules runs first), for
+	// the same reason as the direct route: what guards it exists before it does.
+	return r.writeIngress(ctx, rend, boundIngressName(rend.fleet), fleetHeader, fleetRef(rend.fleet), "bound")
+}
+
+// writeIngress writes one of the fleet's Ingresses: match header == value, everything to
+// openresty.
+func (r *ModelFleetReconciler) writeIngress(ctx context.Context, rend *fleetRender, name, header, value, route string) error {
 	fleet := rend.fleet
 	svcName, svcPort, err := upstreamService(fleet)
 	if err != nil {
@@ -784,7 +853,7 @@ func (r *ModelFleetReconciler) applyIngress(ctx context.Context, rend *fleetRend
 	pathType := networkingv1.PathTypePrefix
 
 	ing := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{
-		Name: ingressName(fleet), Namespace: fleet.Namespace,
+		Name: name, Namespace: fleet.Namespace,
 	}}
 	// CreateOrUpdate rather than Server-Side Apply: it writes only when the object actually
 	// changed, which matters because every write here is a config push to the gateway. The
@@ -794,7 +863,7 @@ func (r *ModelFleetReconciler) applyIngress(ctx context.Context, rend *fleetRend
 		if ing.Annotations == nil {
 			ing.Annotations = map[string]string{}
 		}
-		ing.Annotations["higress.io/exact-match-header-"+modelHeader] = rend.modelName
+		ing.Annotations["higress.io/exact-match-header-"+header] = value
 		// Long-lived streaming responses: the defaults cut a generation short.
 		ing.Annotations["higress.io/proxy-read-timeout"] = "3600"
 		ing.Annotations["higress.io/proxy-send-timeout"] = "3600"
@@ -809,6 +878,7 @@ func (r *ModelFleetReconciler) applyIngress(ctx context.Context, rend *fleetRend
 		}
 		ing.Labels["app.kubernetes.io/managed-by"] = "autoconfig"
 		ing.Labels["routing.modelsphere.dev/fleet"] = fleet.Name
+		ing.Labels["routing.modelsphere.dev/route"] = route
 
 		ing.Spec.IngressClassName = strPtr(gatewayClass(fleet))
 		ing.Spec.Rules = []networkingv1.IngressRule{{
@@ -852,13 +922,29 @@ func fleetPlugins() []fleetPlugin {
 		// problem. Every other fleet has one - including a fleet with an empty allow-list,
 		// which is how "nobody" is said - so a missing plugin then fails the sync.
 		tolerateMissing: func(f *fleetRender) bool { return isPublicRoute(f.fleet) },
+		directOnly:      true,
 		config: func(f *fleetRender) (any, error) {
 			if isPublicRoute(f.fleet) {
 				// No rule at all. With global_auth=false that is what "open" looks like on
 				// this gateway, and it is what ["*"] asks for.
 				return nil, nil
 			}
-			return sink.RenderKeyAuth(f.fleet.Spec.Gateway.AuthConsumers), nil
+			// authConsumers, minus consumers whose APIConsumer has bindings (unless they
+			// bound this fleet's own name), see bindingPlan.
+			return sink.RenderKeyAuth(f.directAllow), nil
+		},
+	}, {
+		// The bound route's allow list: the consumers bound to this fleet under another
+		// name. With the gateway's header strip in place only model-binding can send a
+		// request here; this rule is the second gate if that strip is ever missing, so it is
+		// written even when nobody is bound (allow: [], nobody).
+		name:  "key-auth",
+		bound: true,
+		config: func(f *fleetRender) (any, error) {
+			if !f.hasBound {
+				return nil, nil // public fleet: no bound route, and a rule left over is withdrawn
+			}
+			return sink.RenderKeyAuth(f.boundAllow), nil
 		},
 	}, {
 		// Without a rule here the gateway presents no credential to openresty: 401.
@@ -872,7 +958,7 @@ func fleetPlugins() []fleetPlugin {
 			if f.upstreamKey == "" {
 				return nil, nil
 			}
-			return sink.RenderAIProxy(f.upstreamKey)
+			return sink.RenderAIProxy(f.upstreamKey, f.modelName)
 		},
 	}, {
 		// Without a rule here the model simply has no token accounting: its absence costs
@@ -1177,10 +1263,11 @@ func (r *ModelFleetReconciler) upsertMatchRule(ctx context.Context, rend *fleetR
 		if err != nil {
 			return fmt.Errorf("read matchRules: %w", err)
 		}
+		identity, ingresses := ruleTarget(rend, p)
 		var mine map[string]any
 		if cfg != nil {
 			mine = map[string]any{
-				"ingress":       []any{rend.ingressRef},
+				"ingress":       ingresses,
 				"configDisable": false,
 				"config":        cfg,
 			}
@@ -1196,7 +1283,7 @@ func (r *ModelFleetReconciler) upsertMatchRule(ctx context.Context, rend *fleetR
 		kept := make([]any, 0, len(rules)+1)
 		placed := false
 		for _, item := range rules {
-			if !ruleBindsTo(item, rend.ingressRef) {
+			if !ruleBindsTo(item, identity) {
 				kept = append(kept, item)
 				continue
 			}
@@ -1228,6 +1315,21 @@ func (r *ModelFleetReconciler) upsertMatchRule(ctx context.Context, rend *fleetR
 	})
 }
 
+// ruleTarget: which of our rules in a plugin an entry is (identity: the Ingress the rule is
+// found by) and which Ingresses it covers. Every plugin's rule covers the fleet's direct
+// route and, when it has one, its bound route - except key-auth, which has one rule per
+// route because the two allow lists differ.
+func ruleTarget(rend *fleetRender, p fleetPlugin) (string, []any) {
+	switch {
+	case p.bound:
+		return rend.boundIngressRef, []any{rend.boundIngressRef}
+	case p.directOnly || !rend.hasBound:
+		return rend.ingressRef, []any{rend.ingressRef}
+	default:
+		return rend.ingressRef, []any{rend.ingressRef, rend.boundIngressRef}
+	}
+}
+
 // unusableErr: nil unless there is a reason, so the write paths can return it unconditionally.
 func unusableErr(plugin, why string) error {
 	if why == "" {
@@ -1241,7 +1343,18 @@ func unusableErr(plugin, why string) error {
 // caller can wait instead of assuming. Returning "gone" from the Delete call alone would be a
 // guess: the object can linger behind its own finalizers or a slow apiserver.
 func (r *ModelFleetReconciler) deleteIngress(ctx context.Context, fleet *routingv1.ModelFleet) (bool, error) {
-	nn := types.NamespacedName{Namespace: fleet.Namespace, Name: ingressName(fleet)}
+	// Both routes. The bound one first: it is the one only a binding reaches.
+	boundGone, err := r.deleteIngressNamed(ctx, fleet.Namespace, boundIngressName(fleet))
+	if err != nil {
+		return false, err
+	}
+	directGone, err := r.deleteIngressNamed(ctx, fleet.Namespace, ingressName(fleet))
+	return boundGone && directGone, err
+}
+
+// deleteIngressNamed removes one Ingress and reports whether it is actually gone.
+func (r *ModelFleetReconciler) deleteIngressNamed(ctx context.Context, ns, name string) (bool, error) {
+	nn := types.NamespacedName{Namespace: ns, Name: name}
 	var ing networkingv1.Ingress
 	if err := r.Get(ctx, nn, &ing); err != nil {
 		if isAbsent(err) {
@@ -1258,7 +1371,8 @@ func (r *ModelFleetReconciler) deleteIngress(ctx context.Context, fleet *routing
 }
 
 func (r *ModelFleetReconciler) cleanupPluginRules(ctx context.Context, fleet *routingv1.ModelFleet) error {
-	rend := &fleetRender{fleet: fleet, ingressRef: fleet.Namespace + "/" + ingressName(fleet)}
+	rend := &fleetRender{fleet: fleet, ingressRef: fleet.Namespace + "/" + ingressName(fleet),
+		boundIngressRef: fleet.Namespace + "/" + boundIngressName(fleet)}
 	var errs []string
 	// Passthrough plugins were written by us too, so they have to be withdrawn by us - both
 	// the ones still in the spec and any we recorded having written.
@@ -1277,7 +1391,8 @@ func (r *ModelFleetReconciler) cleanupPluginRules(ctx context.Context, fleet *ro
 	// A fleet whose gateway namespace changed may still have rules in the old one; deleting
 	// the object is the last chance to take them back.
 	if old := fleet.Status.AppliedGatewayNamespace; old != "" && old != gatewayNamespace(fleet) {
-		stale := &fleetRender{fleet: fleet, ingressRef: rend.ingressRef, gatewayNS: old}
+		stale := &fleetRender{fleet: fleet, ingressRef: rend.ingressRef,
+			boundIngressRef: rend.boundIngressRef, gatewayNS: old}
 		for _, p := range plugins {
 			if err := r.upsertMatchRule(ctx, stale, p, nil); err != nil && !isAbsent(err) {
 				errs = append(errs, fmt.Sprintf("%s in %s: %v", p.name, old, err))
@@ -1604,11 +1719,14 @@ func strPtr(s string) *string { return &s }
 // — a member going unready is a change to this fleet's effective weights even though nothing
 // in the ModelFleet changed.
 func (r *ModelFleetReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&routingv1.ModelFleet{}, builder.WithPredicates()).
-		Watches(&routingv1.ModelRoute{}, handler.EnqueueRequestsFromMapFunc(r.fleetsForModelRoute)).
-		Named("modelfleet").
-		Complete(r)
+		Watches(&routingv1.ModelRoute{}, handler.EnqueueRequestsFromMapFunc(r.fleetsForModelRoute))
+	if r.ConsumersServed {
+		// A consumer's bindings decide who is on each fleet route's allow list.
+		b = b.Watches(&routingv1.APIConsumer{}, handler.EnqueueRequestsFromMapFunc(r.fleetsForConsumer))
+	}
+	return b.Named("modelfleet").Complete(r)
 }
 
 func (r *ModelFleetReconciler) fleetsForModelRoute(ctx context.Context, obj client.Object) []reconcile.Request {
@@ -1627,6 +1745,34 @@ func (r *ModelFleetReconciler) fleetsForModelRoute(ctx context.Context, obj clie
 				}})
 				break
 			}
+		}
+	}
+	return out
+}
+
+// fleetsForConsumer: every fleet on the consumer's gateway (and on the one it was last
+// programmed into, when it moved). Its bindings can change any of their allow lists - not
+// only the fleets it names now, but the ones it named before the edit.
+func (r *ModelFleetReconciler) fleetsForConsumer(ctx context.Context, obj client.Object) []reconcile.Request {
+	c, ok := obj.(*routingv1.APIConsumer)
+	if !ok {
+		return nil
+	}
+	gws := map[string]bool{consumerGatewayNamespace(c): true}
+	if old := c.Status.AppliedGatewayNamespace; old != "" {
+		gws[old] = true
+	}
+	var fleets routingv1.ModelFleetList
+	if err := r.List(ctx, &fleets); err != nil {
+		return nil
+	}
+	var out []reconcile.Request
+	for i := range fleets.Items {
+		f := &fleets.Items[i]
+		if gws[gatewayNamespace(f)] {
+			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{
+				Namespace: f.Namespace, Name: f.Name,
+			}})
 		}
 	}
 	return out

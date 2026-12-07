@@ -116,6 +116,9 @@ func runController(leaderElect bool) error {
 			Client:    mgr.GetClient(),
 			APIReader: mgr.GetAPIReader(),
 			Scheme:    mgr.GetScheme(),
+			// Bindings only where their CRD is served: watching an unserved kind blocks the
+			// cache sync and would crash-loop this pod.
+			ConsumersServed: served["APIConsumer"],
 		}).SetupWithManager(mgr); err != nil {
 			return err
 		}
@@ -164,6 +167,16 @@ func runController(leaderElect bool) error {
 		default:
 			if err := (&controller.KeyAuthReconciler{APIConsumerReconciler: consumers}).
 				SetupWithManager(mgr); err != nil {
+				return err
+			}
+		}
+		// Name routes of per-consumer bindings (APIConsumer.spec.models): they join both
+		// kinds, so both CRDs have to be served.
+		if served["ModelFleet"] {
+			if err := (&controller.ModelNameReconciler{
+				Client: mgr.GetClient(),
+				Scheme: mgr.GetScheme(),
+			}).SetupWithManager(mgr); err != nil {
 				return err
 			}
 		}

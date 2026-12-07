@@ -47,6 +47,59 @@ type APIConsumerSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	CredentialsSecretRef string `json:"credentialsSecretRef"`
+	// Models: the model names this consumer may call, each bound to the ModelFleet that
+	// serves it for this consumer. Two consumers can bind the same name to different fleets
+	// (tenant-a's `qwen` is the fast pool, tenant-b's the slow one), and one fleet can answer
+	// to different names for different consumers.
+	//
+	// Empty or absent: this consumer calls each fleet by its own modelName, on every fleet
+	// whose gateway.authConsumers lists it - exactly as before this field existed. With one
+	// or more bindings, the consumer may call EXACTLY its bound names, and authConsumers no
+	// longer applies to it: a fleet's own modelName is callable only if it is bound.
+	// (Removing the last binding therefore returns the consumer to its authConsumers grants;
+	// an empty list cannot mean "nothing", because a list written empty by a client comes
+	// back absent.)
+	//
+	// A binding is refused, and reported in status.models, when its fleet does not exist in
+	// this namespace, is on another gateway, or is public (authConsumers ["*"]: a public
+	// route carries no trusted caller to bind on); or when its name is another fleet's
+	// modelName - a fleet's own name means that fleet, for everyone.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=256
+	Models []ModelBinding `json:"models,omitempty"`
+}
+
+// ModelBinding: a model name as this consumer sends it in body.model, and the fleet that
+// serves it for this consumer.
+type ModelBinding struct {
+	// Name: what this consumer sends as body.model. Visible ASCII without spaces: it is
+	// matched exactly and travels in request headers.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=200
+	// +kubebuilder:validation:Pattern=`^[!-~]+$`
+	Name string `json:"name"`
+	// Fleet: the ModelFleet, in this consumer's namespace, that serves the name. The
+	// gateway sends it the fleet's own modelName, so the engine never sees the alias.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
+	Fleet string `json:"fleet"`
+}
+
+// ModelBindingStatus: whether one binding is in effect.
+type ModelBindingStatus struct {
+	Name  string `json:"name"`
+	Fleet string `json:"fleet"`
+	// Accepted: the binding is in effect on the gateway. False means it is not, and that it
+	// never routes anywhere else.
+	Accepted bool `json:"accepted"`
+	// Reason: why a binding was refused, CamelCase; empty when accepted.
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// +optional
+	Message string `json:"message,omitempty"`
 }
 
 // APIConsumerStatus is what the console reads to answer "is this key live yet".
@@ -81,7 +134,13 @@ type APIConsumerStatus struct {
 	// gateway change"; observedGeneration and Programmed answer the latter.
 	// +optional
 	LastSyncTime *metav1.Time `json:"lastSyncTime,omitempty"`
-	// Conditions: Programmed (the gateway carries this consumer's credentials).
+	// Models: one entry per spec.models binding, saying whether it is in effect.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	Models []ModelBindingStatus `json:"models,omitempty"`
+	// Conditions: Programmed (the gateway carries this consumer's credentials), and
+	// ModelsResolved (every spec.models binding is in effect) when spec.models is set.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

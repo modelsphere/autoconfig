@@ -568,6 +568,46 @@ Higress controller 根本不下发 `defaultConfig`,空规则到达插件时全�
 和这次摘 `matchRules` 同一种拆法。在 chart 还在渲染、而 `APIConsumer` 一个都没建的中间状态下,
 上面第二条规则保证这个 controller 不会去动那份名单。
 
+### 按调用方绑定模型名(`spec.models`)
+
+同一个名字对不同调用方可以指不同的 fleet,同一个 fleet 对不同调用方也可以叫不同的名字:
+
+```yaml
+kind: APIConsumer
+metadata: {name: tenant-a, namespace: llm-route}
+spec:
+  credentialsSecretRef: tenant-a-keys
+  models:                                  # 名字在本对象内唯一(API server 校验)
+  - {name: qwen,        fleet: qwen-fast}  # tenant-b 可以把 qwen 绑到 qwen-slow
+  - {name: qwen3.5-35b, fleet: qwen-fast}  # 同一个 fleet 的另一个名字
+```
+
+- **不写(或为空)**:和以前完全一样,按各 fleet 的 `gateway.authConsumers` 用 fleet 自己的 `modelName` 调。
+  空列表不能表示「什么都不能调」:客户端写回一个空列表,读回来就是没有这个字段。
+- **写了**:这个调用方**只能**用它绑的名字,`authConsumers` 对它不再生效;fleet 自己的 `modelName`
+  也要绑了才能用。
+- **拒绝**(写在 `status.models`,`ModelsResolved=False`,被拒的绑定哪儿也不路由):fleet 不在本 ns
+  (`FleetNotFound`)、在别的网关(`FleetOnAnotherGateway`)、是公开路由 `["*"]`(`FleetIsPublic`,公开路由上
+  没有经过认证的调用方可绑)、名字是另一个 fleet 的 `modelName`(`NameIsAnotherFleet`)、同一个 consumer 名被
+  两个对象占用(`ConsumerNameConflict`)、网关缺 `model-binding` 插件(`BindingPluginMissing`)。
+
+**网关上是什么样(两段路由,fleet 仍是所有按 fleet 配置的单位):**
+
+| 对象 | 谁写 | 作用 |
+|---|---|---|
+| `llm-fleet-<fleet>`(已有) | fleet reconciler | 匹配 `x-higress-llm-model: <modelName>`;key-auth 放 `authConsumers` 里**没有**绑定的 + 绑了这个 fleet 自己名字的 |
+| `llm-fleet-<fleet>-bound` | fleet reconciler | 匹配 `x-higress-llm-fleet: <ns>/<fleet>`,后端同上;key-auth 只放用别的名字绑了这个 fleet 的。公开 fleet 没有这一条 |
+| `<网关 ns>/llm-name-<hash>` | name-route reconciler(每个网关一份) | 每个「不是任何 fleet 的 modelName」的绑定名一条:匹配名字;key-auth 放绑了这个名字的;`model-binding` 规则把每个调用方映射到它的 fleet。**后端是没有 endpoint 的 `llm-name-unresolved`**:还停在这条路由上的请求没被解析过,ai-proxy 也没换 key,绝不能到引擎 |
+
+`model-binding`(AUTHN 300,在 key-auth 之后)设置 `x-higress-llm-fleet`、移走 `x-higress-llm-model`,
+Envoy 重新选路,请求落到 fleet 的 bound 路由上,之后所有插件用的都是这个 fleet 的规则。每个 fleet 的
+`ai-proxy` 规则带 `modelMapping: {"*": <modelName>}`,引擎和 ai-backend-router 看到的永远是 fleet 自己的名字。
+
+**依赖网关侧**:`higress-llm` 0.1.2 起在所有插件之前剥掉客户端带的 `x-mse-consumer`、`x-higress-llm-fleet`、
+`x-higress-requested-model`;`model-binding` 插件(`FAIL_CLOSE`,全局配置 `{"bindings": {}}`)。
+顺序和 fleet 一样:**先写规则再建路由,先撤路由再撤规则**。需要两个 CRD 都在:没有 APIConsumer CRD 时
+fleet 只看 `authConsumers`,也不 watch APIConsumer。
+
 ## 消费方接入
 
 autoconfig 只负责把配置**写进已有的 ConfigMap**(不创建 chart、不创建 ConfigMap);消费方各自 chart 建初始

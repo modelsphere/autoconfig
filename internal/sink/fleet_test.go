@@ -182,7 +182,7 @@ func TestDecisionTableVersionTracksContent(t *testing.T) {
 }
 
 func TestRenderAIProxyRejectsEmptyToken(t *testing.T) {
-	if _, err := RenderAIProxy("  "); err == nil {
+	if _, err := RenderAIProxy("  ", "m"); err == nil {
 		t.Fatal("want error for an empty upstream token")
 	}
 }
@@ -332,14 +332,20 @@ func TestRenderAIStatisticsWireShape(t *testing.T) {
 // Same for ai-proxy: the credential the gateway presents upstream, in the shape that plugin
 // reads. "openai" is the protocol, not a destination - openresty speaks it.
 func TestRenderAIProxyWireShape(t *testing.T) {
-	cfg, err := RenderAIProxy("sk-upstream")
+	cfg, err := RenderAIProxy("sk-upstream", "qwen-fast")
 	if err != nil {
 		t.Fatal(err)
 	}
 	b, _ := json.Marshal(cfg)
-	const want = `{"provider":{"type":"openai","apiTokens":["sk-upstream"]}}`
+	// modelMapping "*": a request bound to this fleet under another name (APIConsumer
+	// spec.models) must reach the engine and ai-backend-router as the fleet's own name.
+	const want = `{"provider":{"type":"openai","apiTokens":["sk-upstream"],"modelMapping":{"*":"qwen-fast"}}}`
 	if string(b) != want {
 		t.Fatalf("rendered %s\nwant     %s", b, want)
+	}
+	cfg, _ = RenderAIProxy("sk-upstream", "")
+	if b, _ := json.Marshal(cfg); string(b) != `{"provider":{"type":"openai","apiTokens":["sk-upstream"]}}` {
+		t.Fatalf("no model name: rendered %s", b)
 	}
 }
 

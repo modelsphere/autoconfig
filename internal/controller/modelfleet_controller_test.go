@@ -138,7 +138,7 @@ func newFleetReconciler(t *testing.T, objs ...client.Object) (*ModelFleetReconci
 		WithObjects(objs...).
 		WithStatusSubresource(&routingv1.ModelFleet{}).
 		Build()
-	return &ModelFleetReconciler{Client: c, Scheme: s}, c
+	return &ModelFleetReconciler{Client: c, Scheme: s, ConsumersServed: true}, c
 }
 
 func reconcileFleet(t *testing.T, r *ModelFleetReconciler) {
@@ -181,8 +181,10 @@ func TestFleetReconcileHappyPath(t *testing.T) {
 		t.Fatalf("match rules = %d, want 1", len(rules))
 	}
 	rule := rules[0].(map[string]any)
+	// One rule covering both of the fleet's routes: the direct one and the bound one a
+	// per-consumer binding reaches (APIConsumer.spec.models).
 	ings, _, _ := unstructured.NestedStringSlice(rule, "ingress")
-	if len(ings) != 1 || ings[0] != "llm-route/llm-fleet-glm-5.3" {
+	if len(ings) != 2 || ings[0] != "llm-route/llm-fleet-glm-5.3" || ings[1] != "llm-route/llm-fleet-glm-5.3-bound" {
 		t.Fatalf("rule bound to %v", ings)
 	}
 	backends, _, _ := unstructured.NestedSlice(rule, "config", "decisions", "static", "models", "glm-5.3", "backends")
@@ -532,8 +534,8 @@ func TestTwoFleetsSharingAPluginSettle(t *testing.T) {
 	reconcile("glm-5.3")
 	reconcile("qwen-7b")
 	first := order()
-	if len(first) != 2 {
-		t.Fatalf("rules = %v, want one per fleet", first)
+	if len(first) != 4 || len(getPlugin(t, c, "ai-statistics")) != 2 {
+		t.Fatalf("rules = %v, want one per fleet, each covering its direct and bound route", first)
 	}
 
 	// Now resync both, repeatedly, with nothing changed. Neither the order nor the object may
@@ -853,8 +855,13 @@ func TestFleetEmptyAuthConsumersDeniesEveryone(t *testing.T) {
 		t.Fatalf("a closed route failed to publish: %+v", fleet.Status.Conditions)
 	}
 	rules := getPlugin(t, c, "key-auth")
-	if len(rules) != 1 {
-		t.Fatalf("key-auth rules = %d, want 1 (an empty allow-list is still a rule)", len(rules))
+	// Two rules: the direct route's and the bound route's. Nobody is bound, so the bound
+	// route's allow list is empty too - still a rule, never an open route.
+	if len(rules) != 2 {
+		t.Fatalf("key-auth rules = %d, want 2 (an empty allow-list is still a rule)", len(rules))
+	}
+	if a, _, _ := unstructured.NestedSlice(rules[1].(map[string]any), "config", "allow"); len(a) != 0 {
+		t.Fatalf("bound route allow = %v, want empty", a)
 	}
 	allow, found, _ := unstructured.NestedSlice(rules[0].(map[string]any), "config", "allow")
 	if !found {
@@ -877,6 +884,18 @@ func TestFleetEmptyAuthConsumersDeniesEveryone(t *testing.T) {
 	fleet.Spec.Gateway.AuthConsumers = []string{"*"}
 	if err := c.Update(context.Background(), &fleet); err != nil {
 		t.Fatal(err)
+	}
+	// A public fleet has no bound route. The first pass takes that route down and stops;
+	// its key-auth rule goes on the next pass, once the route is gone - never the other way
+	// round, which would leave a live route without its guard.
+	reconcileFleet(t, r)
+	var bound networkingv1.Ingress
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "llm-route",
+		Name: "llm-fleet-glm-5.3-bound"}, &bound); err == nil {
+		t.Fatal("the bound route of a public fleet is still live")
+	}
+	if n := len(getPlugin(t, c, "key-auth")); n != 2 {
+		t.Fatalf("key-auth rules = %d after the first pass, want 2: rules go after the route", n)
 	}
 	reconcileFleet(t, r)
 	_ = c.Get(context.Background(), nn, &fleet)
@@ -1495,8 +1514,10 @@ func TestFleetExtraPluginIsPassedThroughVerbatim(t *testing.T) {
 		t.Fatalf("rules = %d, want 1", len(rules))
 	}
 	rule := rules[0].(map[string]any)
+	// One rule covering both of the fleet's routes: the direct one and the bound one a
+	// per-consumer binding reaches (APIConsumer.spec.models).
 	ings, _, _ := unstructured.NestedStringSlice(rule, "ingress")
-	if len(ings) != 1 || ings[0] != "llm-route/llm-fleet-glm-5.3" {
+	if len(ings) != 2 || ings[0] != "llm-route/llm-fleet-glm-5.3" || ings[1] != "llm-route/llm-fleet-glm-5.3-bound" {
 		t.Fatalf("rule bound to %v", ings)
 	}
 	name, _, _ := unstructured.NestedString(rule, "config", "rule_name")
