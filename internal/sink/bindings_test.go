@@ -17,7 +17,8 @@ var (
 )
 
 func consumer(name string, models ...BindingSpec) BindingConsumer {
-	return BindingConsumer{Key: "llm-route/" + name, Namespace: "llm-route", Consumer: name, Models: models}
+	return BindingConsumer{Key: "llm-route/" + name, Namespace: "llm-route", Consumer: name, Models: models,
+		Programmed: true}
 }
 
 func bind(name, fleet string) BindingSpec { return BindingSpec{Name: name, Fleet: fleet} }
@@ -101,27 +102,53 @@ func TestPlanRefusals(t *testing.T) {
 // A consumer's fleets are in its own namespace: a same-named fleet elsewhere is not found.
 func TestPlanFleetIsLookedUpInTheConsumersNamespace(t *testing.T) {
 	c := BindingConsumer{Key: "team-x/tenant-a", Namespace: "team-x", Consumer: "tenant-a",
-		Models: []BindingSpec{bind("qwen", "qwen-fast")}}
+		Models: []BindingSpec{bind("qwen", "qwen-fast")}, Programmed: true}
 	plan := PlanBindings(gw, []BindingConsumer{c}, fleets)
 	if v := plan.Verdicts["team-x/tenant-a"][0]; v.Accepted || v.Reason != BindingFleetNotFound {
 		t.Errorf("verdict = %+v", v)
 	}
 }
 
-// Two objects with one consumer name: the first (by key) keeps its bindings, the second gets
-// none - never a merge.
+// Two objects with one consumer name: the gateway carries the incumbent's credentials, so
+// only its bindings count - never the other object's, even one that sorts first. An impostor
+// must neither steer the consumer's traffic nor, by having bindings, take it off allow lists.
+func TestPlanOnlyTheProgrammedObjectSpeaksForAConsumer(t *testing.T) {
+	incumbent := consumer("tenant-a", bind("qwen", "qwen-fast"))
+	impostor := BindingConsumer{Key: "llm-route/aaa-impostor", Namespace: "llm-route", Consumer: "tenant-a",
+		Models: []BindingSpec{bind("qwen", "qwen-slow")}}
+	plan := PlanBindings(gw, []BindingConsumer{impostor, incumbent}, fleets)
+	if got := plan.NameRoutes["qwen"]["tenant-a"]; got != "llm-route/qwen-fast" {
+		t.Errorf("tenant-a's qwen = %q, want the incumbent's fleet", got)
+	}
+	v := plan.Verdicts["llm-route/aaa-impostor"]
+	if len(v) != 1 || v[0].Accepted || v[0].Reason != BindingNotProgrammed {
+		t.Errorf("impostor verdicts = %+v", v)
+	}
+
+	// An impostor alone, with bindings, must not take the consumer off its fleets.
+	plan = PlanBindings(gw, []BindingConsumer{impostor}, fleets)
+	if plan.WithModels["tenant-a"] {
+		t.Error("an unprogrammed object's bindings took tenant-a off authConsumers")
+	}
+	if got := plan.DirectAllow("llm-route/qwen-fast", []string{"tenant-a"}); !reflect.DeepEqual(got, []string{"tenant-a"}) {
+		t.Errorf("direct allow = %v", got)
+	}
+}
+
+// Two programmed objects with one name cannot happen through the consumer reconciler; if it
+// ever does, the first keeps its bindings and the second gets none - never a merge.
 func TestPlanConsumerNameConflict(t *testing.T) {
 	a := consumer("tenant-a", bind("qwen", "qwen-fast"))
-	b := BindingConsumer{Key: "llm-route/zz-impostor", Namespace: "llm-route", Consumer: "tenant-a",
-		Models: []BindingSpec{bind("qwen", "qwen-slow")}}
+	b := BindingConsumer{Key: "llm-route/zz-other", Namespace: "llm-route", Consumer: "tenant-a",
+		Models: []BindingSpec{bind("qwen", "qwen-slow")}, Programmed: true}
 	plan := PlanBindings(gw, []BindingConsumer{b, a}, fleets)
 	if got := plan.NameRoutes["qwen"]["tenant-a"]; got != "llm-route/qwen-fast" {
 		t.Errorf("tenant-a's qwen = %q", got)
 	}
-	v := plan.Verdicts["llm-route/zz-impostor"]
+	v := plan.Verdicts["llm-route/zz-other"]
 	if len(v) != 1 || v[0].Accepted || v[0].Reason != BindingConsumerConflict ||
 		!strings.Contains(v[0].Message, "llm-route/tenant-a") {
-		t.Errorf("impostor verdicts = %+v", v)
+		t.Errorf("second object's verdicts = %+v", v)
 	}
 }
 

@@ -1724,7 +1724,8 @@ func (r *ModelFleetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&routingv1.ModelRoute{}, handler.EnqueueRequestsFromMapFunc(r.fleetsForModelRoute))
 	if r.ConsumersServed {
 		// A consumer's bindings decide who is on each fleet route's allow list.
-		b = b.Watches(&routingv1.APIConsumer{}, handler.EnqueueRequestsFromMapFunc(r.fleetsForConsumer))
+		b = b.Watches(&routingv1.APIConsumer{}, handler.EnqueueRequestsFromMapFunc(r.fleetsForConsumer),
+			builder.WithPredicates(consumerBindingChanged))
 	}
 	return b.Named("modelfleet").Complete(r)
 }

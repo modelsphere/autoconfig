@@ -20,7 +20,11 @@ import (
 	"autoconfig/internal/sink"
 )
 
-const gwNS = "higress-system"
+const (
+	gwNS = "higress-system"
+	// routeNS: where name routes live - their fleets' namespace, never the gateway's.
+	routeNS = "llm-route"
+)
 
 func namedFleet(name string) *routingv1.ModelFleet {
 	f := fleetFixture()
@@ -61,7 +65,7 @@ func ruleFor(t *testing.T, c client.Client, plugin, ref string) (map[string]any,
 func nameIngress(t *testing.T, c client.Client, name string) (*networkingv1.Ingress, bool) {
 	t.Helper()
 	var ing networkingv1.Ingress
-	err := c.Get(context.Background(), types.NamespacedName{Namespace: gwNS, Name: sink.NameRouteIngress(name)}, &ing)
+	err := c.Get(context.Background(), types.NamespacedName{Namespace: routeNS, Name: sink.NameRouteIngress(name)}, &ing)
 	return &ing, err == nil
 }
 
@@ -86,7 +90,7 @@ func twoTenants() []client.Object {
 func TestNameRouteIsPublished(t *testing.T) {
 	r, c := newNameReconciler(t, twoTenants()...)
 	reconcileNames(t, r)
-	ref := nameRouteRef(gwNS, "qwen")
+	ref := nameRouteRef(routeNS, "qwen")
 
 	allow, ok := ruleFor(t, c, "key-auth", ref)
 	if !ok {
@@ -118,7 +122,7 @@ func TestNameRouteIsPublished(t *testing.T) {
 		t.Errorf("backend = %s, want the no-endpoint %s", be.Name, unresolvedService)
 	}
 	var svc corev1.Service
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: gwNS, Name: unresolvedService}, &svc); err != nil {
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: routeNS, Name: unresolvedService}, &svc); err != nil {
 		t.Fatalf("unresolved service: %v", err)
 	}
 	if len(svc.Spec.Selector) != 0 {
@@ -184,7 +188,7 @@ func TestNoBindingPluginPublishesNoNameRoute(t *testing.T) {
 	if _, ok := nameIngress(t, c, "qwen"); ok {
 		t.Fatal("name route published without model-binding")
 	}
-	if _, ok := ruleFor(t, c, "key-auth", nameRouteRef(gwNS, "qwen")); ok {
+	if _, ok := ruleFor(t, c, "key-auth", nameRouteRef(routeNS, "qwen")); ok {
 		t.Fatal("key-auth rule for an unpublished name route")
 	}
 	st := consumerStatus(t, c, "tenant-a")
@@ -228,7 +232,7 @@ func TestStaleNameRouteGoesRouteFirst(t *testing.T) {
 	objs := twoTenants()
 	r, c := newNameReconciler(t, objs...)
 	reconcileNames(t, r)
-	ref := nameRouteRef(gwNS, "qwen")
+	ref := nameRouteRef(routeNS, "qwen")
 
 	for _, who := range []string{"tenant-a", "tenant-b"} {
 		var a routingv1.APIConsumer
@@ -279,6 +283,50 @@ func TestNameRoutesLeaveOtherRulesAlone(t *testing.T) {
 	reconcileNames(t, r)
 	if _, ok := ruleFor(t, c, "key-auth", "llm-route/llm-fleet-qwen-fast"); !ok {
 		t.Error("a fleet's key-auth rule was removed by the name-route cleanup")
+	}
+}
+
+// Higress names the routes of Ingresses in its own namespace without the namespace, so a match
+// rule "higress-system/<name>" never matches them: a name route there would run with no
+// key-auth and no binding. It has to live with its fleets.
+func TestNameRouteIsNeverInTheGatewayNamespace(t *testing.T) {
+	r, c := newNameReconciler(t, twoTenants()...)
+	reconcileNames(t, r)
+	var ings networkingv1.IngressList
+	if err := c.List(context.Background(), &ings, client.InNamespace(gwNS)); err != nil {
+		t.Fatal(err)
+	}
+	if len(ings.Items) != 0 {
+		t.Fatalf("Ingresses in the gateway namespace: %v", ings.Items[0].Name)
+	}
+	ing, ok := nameIngress(t, c, "qwen")
+	if !ok || ing.Labels[nameRouteGateway] != gwNS {
+		t.Fatalf("name route missing from %s, or not labelled with its gateway: %+v", routeNS, ing.Labels)
+	}
+	for _, p := range []string{"key-auth", bindingPlugin} {
+		if _, ok := ruleFor(t, c, p, routeNS+"/"+sink.NameRouteIngress("qwen")); !ok {
+			t.Errorf("%s rule does not name the route where it lives", p)
+		}
+	}
+}
+
+// Only the object the gateway carries credentials for speaks for a consumer: a second object
+// claiming tenant-a's name, unprogrammed, gets no say in where tenant-a's qwen goes.
+func TestNameRouteFollowsTheProgrammedObject(t *testing.T) {
+	impostor := apiConsumer("aaa-impostor", modelBinding("qwen", "qwen-slow"))
+	impostor.Spec.ConsumerName = "tenant-a"
+	impostor.Status = routingv1.APIConsumerStatus{}
+	r, c := newNameReconciler(t, namedFleet("qwen-fast"), namedFleet("qwen-slow"),
+		wasmPluginIn(gwNS, "key-auth"), wasmPluginIn(gwNS, bindingPlugin),
+		apiConsumer("tenant-a", modelBinding("qwen", "qwen-fast")), impostor)
+	reconcileNames(t, r)
+	binding, _ := ruleFor(t, c, bindingPlugin, nameRouteRef(routeNS, "qwen"))
+	if got := binding["bindings"]; !reflect.DeepEqual(got, map[string]any{"tenant-a": "llm-route/qwen-fast"}) {
+		t.Errorf("bindings = %v", got)
+	}
+	st := consumerStatus(t, c, "aaa-impostor")
+	if len(st.Models) != 1 || st.Models[0].Accepted || st.Models[0].Reason != sink.BindingNotProgrammed {
+		t.Errorf("impostor status = %+v", st.Models)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	routingv1 "autoconfig/api/v1alpha1"
 )
@@ -19,9 +20,16 @@ import (
 // two routes, the bound route itself, and the model name the upstream is sent.
 
 func apiConsumer(name string, models ...routingv1.ModelBinding) *routingv1.APIConsumer {
+	// Programmed, as the consumer reconciler leaves it once the gateway carries its key:
+	// only a programmed object's bindings count.
 	return &routingv1.APIConsumer{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "llm-route"},
 		Spec:       routingv1.APIConsumerSpec{CredentialsSecretRef: name + "-keys", Models: models},
+		Status: routingv1.APIConsumerStatus{
+			ConsumerName: name, AppliedGatewayNamespace: "higress-system",
+			Conditions: []metav1.Condition{{Type: condProgrammed, Status: metav1.ConditionTrue,
+				Reason: "Programmed", LastTransitionTime: metav1.Now()}},
+		},
 	}
 }
 
@@ -198,5 +206,39 @@ func TestFleetIgnoresBindingsWhenConsumersAreNotServed(t *testing.T) {
 	direct, _ := allowOf(t, c, "llm-route/llm-fleet-glm-5.3")
 	if want := []string{"ops", "tenant-a"}; !reflect.DeepEqual(direct, want) {
 		t.Errorf("direct allow = %v, want %v", direct, want)
+	}
+}
+
+// The binding watches ignore status heartbeats: each one would re-render every fleet on the
+// gateway. A spec edit, or the consumer becoming programmed, does reach them.
+func TestBindingWatchesIgnoreHeartbeats(t *testing.T) {
+	old := apiConsumer("tenant-a", modelBinding("qwen", "glm-5.3"))
+	old.Generation = 1
+	beat := old.DeepCopy()
+	now := metav1.Now()
+	beat.Status.LastSyncTime = &now
+	if consumerBindingChanged.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: beat}) {
+		t.Error("a status heartbeat triggers the binding reconcilers")
+	}
+	edit := old.DeepCopy()
+	edit.Generation = 2
+	if !consumerBindingChanged.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: edit}) {
+		t.Error("a spec edit does not trigger them")
+	}
+	unprogrammed := old.DeepCopy()
+	unprogrammed.Status.Conditions[0].Status = metav1.ConditionFalse
+	if !consumerBindingChanged.Update(event.UpdateEvent{ObjectOld: unprogrammed, ObjectNew: old}) {
+		t.Error("becoming programmed does not trigger them")
+	}
+	f := fleetFixture()
+	fbeat := f.DeepCopy()
+	fbeat.Status.ObservedGeneration = 9
+	if fleetBindingChanged.Update(event.UpdateEvent{ObjectOld: f, ObjectNew: fbeat}) {
+		t.Error("a fleet status write triggers the name-route reconciler")
+	}
+	fedit := f.DeepCopy()
+	fedit.Generation++
+	if !fleetBindingChanged.Update(event.UpdateEvent{ObjectOld: f, ObjectNew: fedit}) {
+		t.Error("a fleet spec edit does not trigger it")
 	}
 }

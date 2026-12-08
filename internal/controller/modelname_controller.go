@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -44,7 +45,11 @@ import (
 
 const (
 	nameRouteLabel = "routing.modelsphere.dev/name-route"
-	nameRouteNote  = "routing.modelsphere.dev/model-name"
+	// nameRouteGateway: which gateway's reconcile owns a name route. Name routes live in
+	// their fleets' namespace, not the gateway's, so the label is how one gateway finds -
+	// and cleans up - its own and nobody else's.
+	nameRouteGateway = "routing.modelsphere.dev/gateway"
+	nameRouteNote    = "routing.modelsphere.dev/model-name"
 	// nameRouteKey: the request name of the one reconcile per gateway namespace.
 	nameRouteKey = "model-names"
 	// unresolvedService: where every name route points. It has no selector and so no
@@ -98,26 +103,49 @@ func (r *ModelNameReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	var errs []string
-	if len(desired) > 0 {
-		if err := r.ensureUnresolvedService(ctx, gwNS); err != nil {
-			// No dead end to point at: publish nothing rather than something worse.
-			errs = append(errs, fmt.Sprintf("service %s: %v", unresolvedService, err))
-			desired = map[string]map[string]string{}
-		}
-	}
-	// Publish: rules first, then the route.
+	// Where each name route lives. Not the gateway's namespace: Higress names the routes of
+	// Ingresses in its own namespace without the namespace, so a match rule written as
+	// "<ns>/<name>" would never match them - the route would run with no key-auth rule and
+	// no binding. The fleets' namespace is where every fleet route already lives.
+	routeNS := map[string]string{}
 	names := make([]string, 0, len(desired))
 	for n := range desired {
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	serviceOK := map[string]error{}
+	published := map[string]map[string]string{}
 	for _, name := range names {
-		if err := r.publish(ctx, gwNS, class, name, desired[name]); err != nil {
+		ns := nameRouteNamespace(desired[name])
+		if ns == gwNS {
+			errs = append(errs, fmt.Sprintf("%q: its fleets are in the gateway's own namespace %q, "+
+				"where Higress names routes without a namespace; a name route cannot be matched there", name, gwNS))
+			continue
+		}
+		if _, done := serviceOK[ns]; !done {
+			serviceOK[ns] = r.ensureUnresolvedService(ctx, ns)
+		}
+		if err := serviceOK[ns]; err != nil {
+			// No dead end to point at: publish nothing rather than something worse.
+			errs = append(errs, fmt.Sprintf("%q: service %s/%s: %v", name, ns, unresolvedService, err))
+			continue
+		}
+		routeNS[name] = ns
+		published[name] = desired[name]
+	}
+	// Publish: rules first, then the route.
+	for _, name := range names {
+		ns, ok := routeNS[name]
+		if !ok {
+			continue
+		}
+		if err := r.publish(ctx, gwNS, ns, class, name, desired[name]); err != nil {
 			errs = append(errs, fmt.Sprintf("%q: %v", name, err))
 		}
 	}
+	desired = published
 	// Withdraw: the route first, its rules once it is gone.
-	pending, err := r.withdrawStale(ctx, gwNS, desired)
+	pending, err := r.withdrawStale(ctx, gwNS, routeNS)
 	if err != nil {
 		errs = append(errs, err.Error())
 	}
@@ -171,8 +199,8 @@ func (r *ModelNameReconciler) gatewayClass(ctx context.Context, gwNS string) (st
 	return "higress", nil
 }
 
-func (r *ModelNameReconciler) ensureUnresolvedService(ctx context.Context, gwNS string) error {
-	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: unresolvedService, Namespace: gwNS}}
+func (r *ModelNameReconciler) ensureUnresolvedService(ctx context.Context, ns string) error {
+	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: unresolvedService, Namespace: ns}}
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
 		if svc.Labels == nil {
 			svc.Labels = map[string]string{}
@@ -186,11 +214,32 @@ func (r *ModelNameReconciler) ensureUnresolvedService(ctx context.Context, gwNS 
 	return err
 }
 
-func nameRouteRef(gwNS, name string) string { return gwNS + "/" + sink.NameRouteIngress(name) }
+func nameRouteRef(ns, name string) string { return ns + "/" + sink.NameRouteIngress(name) }
+
+// isNameRouteRef: a match-rule Ingress ref naming one of our name routes, in any namespace.
+func isNameRouteRef(ref string) bool {
+	i := strings.Index(ref, "/")
+	return i >= 0 && strings.HasPrefix(ref[i+1:], "llm-name-")
+}
+
+// nameRouteNamespace: the namespace a name route lives in - its target fleets' (bindings
+// values are "ns/fleet"). Fleets of one gateway normally share one namespace, the
+// openresty one; if they do not, the first one in order is as good as any: the route only
+// has to be matchable and lead to a dead end, it never reaches a fleet's backend itself.
+func nameRouteNamespace(bindings map[string]string) string {
+	var out string
+	for _, ref := range bindings {
+		ns, _ := splitRef(ref, "")
+		if out == "" || ns < out {
+			out = ns
+		}
+	}
+	return out
+}
 
 // publish writes one name route: its key-auth and model-binding rules, then its Ingress.
-func (r *ModelNameReconciler) publish(ctx context.Context, gwNS, class, name string, bindings map[string]string) error {
-	ref := nameRouteRef(gwNS, name)
+func (r *ModelNameReconciler) publish(ctx context.Context, gwNS, ns, class, name string, bindings map[string]string) error {
+	ref := nameRouteRef(ns, name)
 	consumers := make([]string, 0, len(bindings))
 	table := map[string]any{}
 	for c, fleet := range bindings {
@@ -207,7 +256,7 @@ func (r *ModelNameReconciler) publish(ctx context.Context, gwNS, class, name str
 	if err := upsertRouteRule(ctx, r.Client, gwNS, bindingPlugin, ref, map[string]any{"bindings": table}); err != nil {
 		return fmt.Errorf("%s: %w", bindingPlugin, err)
 	}
-	ing := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: sink.NameRouteIngress(name), Namespace: gwNS}}
+	ing := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: sink.NameRouteIngress(name), Namespace: ns}}
 	pathType := networkingv1.PathTypePrefix
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, ing, func() error {
 		if ing.Annotations == nil {
@@ -220,6 +269,7 @@ func (r *ModelNameReconciler) publish(ctx context.Context, gwNS, class, name str
 		}
 		ing.Labels["app.kubernetes.io/managed-by"] = "autoconfig"
 		ing.Labels[nameRouteLabel] = "true"
+		ing.Labels[nameRouteGateway] = gwNS
 		ing.Spec.IngressClassName = strPtr(class)
 		ing.Spec.Rules = []networkingv1.IngressRule{{
 			IngressRuleValue: networkingv1.IngressRuleValue{HTTP: &networkingv1.HTTPIngressRuleValue{
@@ -241,13 +291,13 @@ func (r *ModelNameReconciler) publish(ctx context.Context, gwNS, class, name str
 // withdrawStale takes down the name routes nobody binds any more: the Ingress first, and its
 // rules on a later pass, once the Ingress is gone. Reports whether something is still on its
 // way out, so the caller comes back soon rather than at the next resync.
-func (r *ModelNameReconciler) withdrawStale(ctx context.Context, gwNS string, desired map[string]map[string]string) (bool, error) {
+func (r *ModelNameReconciler) withdrawStale(ctx context.Context, gwNS string, routeNS map[string]string) (bool, error) {
 	want := map[string]bool{}
-	for name := range desired {
-		want[nameRouteRef(gwNS, name)] = true
+	for name, ns := range routeNS {
+		want[nameRouteRef(ns, name)] = true
 	}
 	var ings networkingv1.IngressList
-	if err := r.List(ctx, &ings, client.InNamespace(gwNS), client.MatchingLabels{nameRouteLabel: "true"}); err != nil {
+	if err := r.List(ctx, &ings, client.MatchingLabels{nameRouteLabel: "true", nameRouteGateway: gwNS}); err != nil {
 		return false, fmt.Errorf("list name routes: %w", err)
 	}
 	live := map[string]bool{}
@@ -255,7 +305,7 @@ func (r *ModelNameReconciler) withdrawStale(ctx context.Context, gwNS string, de
 	var errs []string
 	for i := range ings.Items {
 		ing := &ings.Items[i]
-		ref := gwNS + "/" + ing.Name
+		ref := ing.Namespace + "/" + ing.Name
 		live[ref] = true
 		if want[ref] {
 			continue
@@ -267,11 +317,11 @@ func (r *ModelNameReconciler) withdrawStale(ctx context.Context, gwNS string, de
 			}
 		}
 	}
-	// Rules whose route is gone and not wanted. Only rules on our own name routes: the
-	// prefix keeps this away from every other rule in key-auth.
-	prefix := gwNS + "/llm-name-"
+	// Rules whose route is gone and not wanted. Only rules on our own name routes (the
+	// llm-name- prefix), which keeps this away from every other rule in key-auth. The plugins
+	// are this gateway's, so every name-route rule in them is this gateway's too.
 	for _, plugin := range []string{"key-auth", bindingPlugin} {
-		refs, err := ruleRefs(ctx, r.Client, gwNS, plugin, prefix)
+		refs, err := ruleRefs(ctx, r.Client, gwNS, plugin)
 		if err != nil {
 			if !isAbsent(err) {
 				errs = append(errs, fmt.Sprintf("%s: %v", plugin, err))
@@ -293,8 +343,8 @@ func (r *ModelNameReconciler) withdrawStale(ctx context.Context, gwNS string, de
 	return pending, nil
 }
 
-// ruleRefs: the Ingress refs with the given prefix that the plugin's rules bind to.
-func ruleRefs(ctx context.Context, c client.Client, ns, plugin, prefix string) ([]string, error) {
+// ruleRefs: the name-route Ingress refs the plugin's rules bind to.
+func ruleRefs(ctx context.Context, c client.Client, ns, plugin string) ([]string, error) {
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(wasmPluginGVK)
 	if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: plugin}, obj); err != nil {
@@ -312,7 +362,7 @@ func ruleRefs(ctx context.Context, c client.Client, ns, plugin, prefix string) (
 		}
 		list, _, _ := unstructured.NestedStringSlice(m, "ingress")
 		for _, ref := range list {
-			if strings.HasPrefix(ref, prefix) {
+			if isNameRouteRef(ref) {
 				out = append(out, ref)
 			}
 		}
@@ -453,7 +503,7 @@ func (r *ModelNameReconciler) SetupWithManager(mgr ctrl.Manager) error {
 					return nil
 				}
 				return gatewaysOf(consumerGatewayNamespace(c), c.Status.AppliedGatewayNamespace)
-			})).
+			}), builder.WithPredicates(consumerBindingChanged)).
 		Watches(&routingv1.ModelFleet{}, handler.EnqueueRequestsFromMapFunc(
 			func(_ context.Context, obj client.Object) []reconcile.Request {
 				f, ok := obj.(*routingv1.ModelFleet)
@@ -461,6 +511,6 @@ func (r *ModelNameReconciler) SetupWithManager(mgr ctrl.Manager) error {
 					return nil
 				}
 				return gatewaysOf(gatewayNamespace(f), f.Status.AppliedGatewayNamespace)
-			})).
+			}), builder.WithPredicates(fleetBindingChanged)).
 		Complete(r)
 }

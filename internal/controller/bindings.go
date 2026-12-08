@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	routingv1 "autoconfig/api/v1alpha1"
 	"autoconfig/internal/sink"
@@ -34,6 +37,15 @@ func effectiveModelName(f *routingv1.ModelFleet) string {
 	return f.Name
 }
 
+// consumerProgrammed: the consumer reconciler put this object's credentials into the gateway
+// under its current name. Of two objects claiming one consumer name, only the one it keeps
+// (the incumbent) is programmed - so only that one's bindings count.
+func consumerProgrammed(c *routingv1.APIConsumer) bool {
+	return meta.IsStatusConditionTrue(c.Status.Conditions, condProgrammed) &&
+		c.Status.ConsumerName == consumerName(c) &&
+		c.Status.AppliedGatewayNamespace == consumerGatewayNamespace(c)
+}
+
 // bindingPlan resolves the bindings of every consumer on gateway gwNS, from the cache.
 //
 // A cluster without the APIConsumer CRD (an autoconfig upgraded before its CRDs) has no
@@ -57,6 +69,7 @@ func bindingPlan(ctx context.Context, c client.Reader, gwNS string) (sink.Bindin
 		}
 		v := sink.BindingConsumer{
 			Key: c.Namespace + "/" + c.Name, Namespace: c.Namespace, Consumer: consumerName(c),
+			Programmed: consumerProgrammed(c),
 		}
 		for _, m := range c.Spec.Models {
 			v.Models = append(v.Models, sink.BindingSpec{Name: m.Name, Fleet: m.Fleet})
@@ -79,3 +92,33 @@ func bindingPlan(ctx context.Context, c client.Reader, gwNS string) (sink.Bindin
 	}
 	return sink.PlanBindings(gwNS, views, fviews), nil
 }
+
+// consumerBindingChanged: the APIConsumer updates that can change a binding plan - its spec,
+// its deletion, and whether (and where) the gateway carries it. Not the status heartbeat the
+// consumer reconciler writes every resync: each one would re-render every fleet on the
+// gateway, every fleet reconcile reading its upstream Secret uncached.
+var consumerBindingChanged = predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+	o, ok1 := e.ObjectOld.(*routingv1.APIConsumer)
+	n, ok2 := e.ObjectNew.(*routingv1.APIConsumer)
+	if !ok1 || !ok2 {
+		return true
+	}
+	return o.Generation != n.Generation ||
+		!o.DeletionTimestamp.Equal(n.DeletionTimestamp) ||
+		consumerProgrammed(o) != consumerProgrammed(n) ||
+		o.Status.ConsumerName != n.Status.ConsumerName ||
+		o.Status.AppliedGatewayNamespace != n.Status.AppliedGatewayNamespace
+}}
+
+// fleetBindingChanged: the ModelFleet updates that can change a binding plan (its spec,
+// its deletion, the gateway it was applied to), not its status heartbeat.
+var fleetBindingChanged = predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+	o, ok1 := e.ObjectOld.(*routingv1.ModelFleet)
+	n, ok2 := e.ObjectNew.(*routingv1.ModelFleet)
+	if !ok1 || !ok2 {
+		return true
+	}
+	return o.Generation != n.Generation ||
+		!o.DeletionTimestamp.Equal(n.DeletionTimestamp) ||
+		o.Status.AppliedGatewayNamespace != n.Status.AppliedGatewayNamespace
+}}

@@ -597,7 +597,7 @@ spec:
 |---|---|---|
 | `llm-fleet-<fleet>`(已有) | fleet reconciler | 匹配 `x-higress-llm-model: <modelName>`;key-auth 放 `authConsumers` 里**没有**绑定的 + 绑了这个 fleet 自己名字的 |
 | `llm-fleet-<fleet>-bound` | fleet reconciler | 匹配 `x-higress-llm-fleet: <ns>/<fleet>`,后端同上;key-auth 只放用别的名字绑了这个 fleet 的。公开 fleet 没有这一条 |
-| `<网关 ns>/llm-name-<hash>` | name-route reconciler(每个网关一份) | 每个「不是任何 fleet 的 modelName」的绑定名一条:匹配名字;key-auth 放绑了这个名字的;`model-binding` 规则把每个调用方映射到它的 fleet。**后端是没有 endpoint 的 `llm-name-unresolved`**:还停在这条路由上的请求没被解析过,ai-proxy 也没换 key,绝不能到引擎 |
+| `<fleet 所在 ns>/llm-name-<hash>` | name-route reconciler(每个网关一份,用 `routing.modelsphere.dev/gateway` 标签认领) | 每个「不是任何 fleet 的 modelName」的绑定名一条:匹配名字;key-auth 放绑了这个名字的;`model-binding` 规则把每个调用方映射到它的 fleet。**后端是没有 endpoint 的 `llm-name-unresolved`**:还停在这条路由上的请求没被解析过,ai-proxy 也没换 key,绝不能到引擎 |
 
 `model-binding`(AUTHN 300,在 key-auth 之后)设置 `x-higress-llm-fleet`、移走 `x-higress-llm-model`,
 Envoy 重新选路,请求落到 fleet 的 bound 路由上,之后所有插件用的都是这个 fleet 的规则。每个 fleet 的
@@ -605,7 +605,16 @@ Envoy 重新选路,请求落到 fleet 的 bound 路由上,之后所有插件用�
 
 **依赖网关侧**:`higress-llm` 0.1.2 起在所有插件之前剥掉客户端带的 `x-mse-consumer`、`x-higress-llm-fleet`、
 `x-higress-requested-model`;`model-binding` 插件(`FAIL_CLOSE`,全局配置 `{"bindings": {}}`)。
-顺序和 fleet 一样:**先写规则再建路由,先撤路由再撤规则**。需要两个 CRD 都在:没有 APIConsumer CRD 时
+顺序和 fleet 一样:**先写规则再建路由,先撤路由再撤规则**。
+
+- **名字路由不能放在网关自己的 namespace**:Higress 给 system namespace 里的 Ingress 生成的路由名不带
+  namespace,写成 `higress-system/<名字>` 的 match rule 永远匹配不上 —— 那条路由就没有 key-auth、也没有绑定。
+  所以名字路由和它的 dead-end Service 放在目标 fleet 的 namespace。
+- **只有「网关真正装了它的 key」的对象说了算**:`Programmed=True` 且 `status.consumerName` 等于它的名字。
+  两个对象抢同一个 consumer 名时,consumer reconciler 保留在位的那个;另一个的绑定一律
+  `ConsumerNotProgrammed`,既不能改这个 consumer 的流量去向,也不能把它从 allow list 上拿掉。
+- **绑定本身就是授权**:能写某个 namespace 的 `APIConsumer`,就能把这个调用方绑到该 namespace 的任意非公开
+  fleet,不需要 fleet 的 `authConsumers` 同意。APIConsumer 的写权限因此是一道授权边界,RBAC 要按这个给。需要两个 CRD 都在:没有 APIConsumer CRD 时
 fleet 只看 `authConsumers`,也不 watch APIConsumer。
 
 ## 消费方接入

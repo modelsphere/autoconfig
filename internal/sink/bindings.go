@@ -27,6 +27,7 @@ const (
 	BindingFleetPublic        = "FleetIsPublic"
 	BindingNameIsAnotherFleet = "NameIsAnotherFleet"
 	BindingConsumerConflict   = "ConsumerNameConflict"
+	BindingNotProgrammed      = "ConsumerNotProgrammed"
 )
 
 // BindingConsumer is one APIConsumer of the gateway.
@@ -38,6 +39,12 @@ type BindingConsumer struct {
 	// Consumer is the key-auth consumer name (spec.consumerName, defaulted).
 	Consumer string
 	Models   []BindingSpec
+	// Programmed: the gateway carries this object's credentials under Consumer (its
+	// Programmed condition is true and status.consumerName is Consumer). Only such an object
+	// speaks for the consumer name: of two objects claiming one name, the consumer
+	// reconciler programs the incumbent, and the other must not decide where that
+	// consumer's traffic goes - nor, by having bindings, take it off allow lists.
+	Programmed bool
 }
 
 // BindingSpec is one spec.models entry.
@@ -116,6 +123,16 @@ func PlanBindings(gatewayNS string, consumers []BindingConsumer, fleets []Bindin
 
 	for _, c := range sorted {
 		if len(c.Models) == 0 {
+			continue
+		}
+		if !c.Programmed {
+			v := make([]BindingVerdict, 0, len(c.Models))
+			for _, m := range c.Models {
+				v = append(v, refuse(m, BindingNotProgrammed,
+					fmt.Sprintf("the gateway does not carry this object's credentials as consumer %q "+
+						"(yet); bindings follow the object that does", c.Consumer)))
+			}
+			plan.Verdicts[c.Key] = v
 			continue
 		}
 		// Two objects claiming one consumer name: the consumer reconciler refuses the
