@@ -59,6 +59,9 @@ func main() {
 		if err != nil {
 			log.Fatalf("--seed-once: %v", err)
 		}
+		if *k8sNamespace == "" {
+			log.Fatalf("seed-once mode needs --k8s-namespace (or POD_NAMESPACE env)")
+		}
 		if err := reload.SeedOnce(*k8sNamespace, targets, *kubeconfig); err != nil {
 			log.Fatalf("seed failed: %v", err)
 		}

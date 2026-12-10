@@ -14,10 +14,12 @@ package reload
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -97,17 +99,58 @@ func atomicWriteKey(dir, name string, data []byte) error {
 	return nil
 }
 
+// manifestName 记账文件：持久化 written 集合，进程重启后据此继续识别「我们写过」的 key。
+// 以 ".." 开头确保永不与 ConfigMap key 撞名（CM key 不允许以 ".." 开头），也不是 .conf/.yaml，
+// nginx/CART 不会把它当配置读。
+const manifestName = "..autoconfig-written.json"
+
+// loadWritten 从 manifest 重建 written 集合。文件缺失或损坏都按空集合处理：
+// 宁可漏删（留下孤儿文件）也不误删（把别人的挂载物当自己写的清掉）。
+func loadWritten(dir string) map[string]bool {
+	written := map[string]bool{}
+	data, err := os.ReadFile(filepath.Join(dir, manifestName))
+	if err != nil {
+		return written // 首次运行或读不到：空集合
+	}
+	var keys []string
+	if err := json.Unmarshal(data, &keys); err != nil {
+		log.Printf("[reload] written manifest in %s unreadable, starting empty: %v", dir, err)
+		return written
+	}
+	for _, k := range keys {
+		written[k] = true
+	}
+	return written
+}
+
+// saveWritten 把 written 集合原子落盘（排序后 JSON 数组，复用 atomicWriteKey 的
+// temp+fsync+rename，崩溃时要么旧账要么新账，不会半截）。
+func saveWritten(dir string, written map[string]bool) error {
+	keys := make([]string, 0, len(written))
+	for k := range written {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	data, err := json.Marshal(keys)
+	if err != nil {
+		return fmt.Errorf("marshal written set: %w", err)
+	}
+	return atomicWriteKey(dir, manifestName, data)
+}
+
 // syncConfigMap 把 CM 当前内容与落盘目录对齐：写/更新全部 key，删掉「上一轮由我们写过、
 // 本轮已从 CM 消失」的文件（模型删除后其 conf key 消失，文件不删则 nginx 继续路由到死模型）。
 // 只删 written 集合内的文件——目录里可能有别的挂载物/手工文件，绝不动它们。
 // written 由调用方持有并跨轮传递（幂等：同内容 rename 覆盖无副作用）。
+// 常驻模式经 syncConfigMapWithRetry 调用本函数；written 集合由 manifest 持久化（loadWritten/saveWritten），
+// 进程重启后删除记账不丢。
 func syncConfigMap(cm *corev1.ConfigMap, tgt K8sTarget, written map[string]bool) error {
 	if written == nil {
 		written = map[string]bool{}
 	}
 	current := map[string]bool{}
 	for key, data := range cm.Data {
-		if err := atomicWriteKey(tgt.Dir, key, []byte(data)); err != nil {
+		if err := writeKeyFn(tgt.Dir, key, []byte(data)); err != nil {
 			return fmt.Errorf("configmap %s key %s: %w", cm.Name, key, err)
 		}
 		current[key] = true
@@ -115,7 +158,7 @@ func syncConfigMap(cm *corev1.ConfigMap, tgt K8sTarget, written map[string]bool)
 	}
 	// 二进制 key（BinaryData）同样落盘，与 Data 同名冲突时 CM API 本身不允许，无需去重。
 	for key, data := range cm.BinaryData {
-		if err := atomicWriteKey(tgt.Dir, key, data); err != nil {
+		if err := writeKeyFn(tgt.Dir, key, data); err != nil {
 			return fmt.Errorf("configmap %s binary key %s: %w", cm.Name, key, err)
 		}
 		current[key] = true
@@ -130,6 +173,40 @@ func syncConfigMap(cm *corev1.ConfigMap, tgt K8sTarget, written map[string]bool)
 		}
 	}
 	return nil
+}
+
+// writeKeyFn / sleepFn 独立成 var 便于单测注入（失败注入、免真睡）。
+var (
+	writeKeyFn = atomicWriteKey
+	sleepFn    = time.Sleep
+)
+
+// 同步重试退避：指数从 base 翻倍到 max 封顶。var 便于单测缩短。
+var (
+	syncRetryBase = 500 * time.Millisecond
+	syncRetryMax  = 30 * time.Second
+)
+
+// syncConfigMapWithRetry 带退避地无限重试 syncConfigMap，直到完全成功才返回。
+// 阻塞 informer 的事件处理协程是有意的：同一 CM 的事件被串行化，半更新的目录
+// 绝不会被发布——成功之前不 saveWritten、不 scheduleTrigger，旧磁盘状态原样保留，
+// nginx/CART 继续用上一份完整配置（fail-safe：宁可旧，不可半新）。
+func syncConfigMapWithRetry(cm *corev1.ConfigMap, tgt K8sTarget, written map[string]bool) error {
+	backoff := syncRetryBase
+	for {
+		err := syncConfigMap(cm, tgt, written)
+		if err == nil {
+			return nil
+		}
+		log.Printf("[reload] k8s sync %s failed, retrying in %s: %v", cm.Name, backoff, err)
+		sleepFn(backoff)
+		if backoff < syncRetryMax {
+			backoff *= 2
+			if backoff > syncRetryMax {
+				backoff = syncRetryMax
+			}
+		}
+	}
 }
 
 // newK8sClient 构造 clientset：kubeconfig 非空用它（本地调试），否则走 in-cluster 配置
@@ -171,8 +248,13 @@ func SeedOnce(namespace string, targets []K8sTarget, kubeconfig string) error {
 		if err != nil {
 			return fmt.Errorf("get configmap %s/%s: %w", namespace, tgt.Name, err)
 		}
-		if err := syncConfigMap(cm, tgt, map[string]bool{}); err != nil {
+		written := map[string]bool{}
+		if err := syncConfigMap(cm, tgt, written); err != nil {
 			return err
+		}
+		// 记账随首轮落盘持久化：sidecar 接手后（loadWritten）删除语义无缝衔接。
+		if err := saveWritten(tgt.Dir, written); err != nil {
+			return fmt.Errorf("save written manifest for %s: %w", tgt.Name, err)
 		}
 		log.Printf("[reload] seeded configmap %s -> %s (%d keys)", tgt.Name, tgt.Dir, len(cm.Data)+len(cm.BinaryData))
 	}
@@ -211,9 +293,11 @@ func runK8sWatchOnce(namespace string, targets []K8sTarget, procMatch, sockDir, 
 	}
 
 	// 每个 target 一份跨轮 written 集合，syncConfigMap 靠它识别「我们写过、现已消失」的 key。
+	// 集合从 manifest 重建：sidecar 原地重启（OOM/崩溃/滚动）后删除记账不丢，
+	// 不会留下「上一世写过、这一世不敢删」的永久孤儿配置文件。
 	writtenByTarget := make([]map[string]bool, len(targets))
 	for i := range writtenByTarget {
-		writtenByTarget[i] = map[string]bool{}
+		writtenByTarget[i] = loadWritten(targets[i].Dir)
 	}
 
 	informerStop := make(chan struct{})
@@ -235,8 +319,13 @@ func runK8sWatchOnce(namespace string, targets []K8sTarget, procMatch, sockDir, 
 				if cm.Name != tgt.Name { // 双保险:field selector 由 API Server 过滤,本地/测试环境可能不生效
 					return
 				}
-				if err := syncConfigMap(cm, targets[i], writtenByTarget[i]); err != nil {
-					log.Printf("[reload] k8s sync %s: %v", cm.Name, err)
+				// 完全成功才记账+发信号：半更新目录绝不发布给 nginx/CART（见 syncConfigMapWithRetry）。
+				if err := syncConfigMapWithRetry(cm, targets[i], writtenByTarget[i]); err != nil {
+					return // 不可达：WithRetry 无限重试
+				}
+				if err := saveWritten(targets[i].Dir, writtenByTarget[i]); err != nil {
+					// 配置文件本身已落盘成功，记账失败只影响下次重启后的删除语义，不该拦住信号。
+					log.Printf("[reload] k8s save written manifest %s: %v", targets[i].Name, err)
 				}
 				scheduleTrigger()
 			},
@@ -245,8 +334,11 @@ func runK8sWatchOnce(namespace string, targets []K8sTarget, procMatch, sockDir, 
 				if cm.Name != tgt.Name {
 					return
 				}
-				if err := syncConfigMap(cm, targets[i], writtenByTarget[i]); err != nil {
-					log.Printf("[reload] k8s sync %s: %v", cm.Name, err)
+				if err := syncConfigMapWithRetry(cm, targets[i], writtenByTarget[i]); err != nil {
+					return // 不可达：WithRetry 无限重试
+				}
+				if err := saveWritten(targets[i].Dir, writtenByTarget[i]); err != nil {
+					log.Printf("[reload] k8s save written manifest %s: %v", targets[i].Name, err)
 				}
 				scheduleTrigger()
 			},
@@ -258,6 +350,9 @@ func runK8sWatchOnce(namespace string, targets []K8sTarget, procMatch, sockDir, 
 					}
 				}
 				writtenByTarget[i] = map[string]bool{}
+				if err := saveWritten(targets[i].Dir, writtenByTarget[i]); err != nil {
+					log.Printf("[reload] k8s save written manifest %s: %v", targets[i].Name, err)
+				}
 				scheduleTrigger()
 			},
 		}, nil)
