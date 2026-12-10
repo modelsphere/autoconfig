@@ -592,10 +592,11 @@ spec:
 - **拒绝**(写在 `status.models`,`ModelsResolved=False`,被拒的绑定哪儿也不路由):fleet 不在本 ns
   (`FleetNotFound`)、在别的网关(`FleetOnAnotherGateway`)、是公开路由 `["*"]`(`FleetIsPublic`,公开路由上
   没有经过认证的调用方可绑)、名字是另一个 fleet 的 `modelName`(`NameIsAnotherFleet`)、同一个 consumer 名被
-  两个对象占用(`ConsumerNameConflict`)、网关缺 `model-binding` 插件(`BindingPluginMissing`,只影响
-  别名;绑 fleet 自己的 `modelName` 不需要插件)、别名绑到网关自己 ns 里的 fleet(`FleetInGatewayNamespace`:
-  Higress 给网关 ns 里的 Ingress 起路由名时不带 ns,名字路由的 `<ns>/<name>` 规则匹配不上;绑 fleet 自己的
-  `modelName` 不受影响)。另有一个只出现在 status 里的原因:绑定本身合法,但这一轮它的名字路由没能发布
+  两个对象占用(`ConsumerNameConflict`)。下面三条只拒**别名**(不是 fleet 自己 `modelName` 的名字),绑 fleet
+  自己的 `modelName` 不受影响:网关缺 `key-auth`、`model-binding` 或 `ai-proxy` 插件(`BindingPluginMissing`)、
+  fleet 在网关自己的 ns 里(`FleetInGatewayNamespace`:Higress 给网关 ns 里的 Ingress 起路由名时不带 ns,
+  名字路由的 `<ns>/<name>` 规则匹配不上)、fleet 写了 `upstreamAuthSecretRef: none`(`FleetHasNoModelMapping`:
+  没有 ai-proxy 规则,也就没有 `modelMapping` 把别名换成 fleet 的 `modelName`,ai-backend-router 会回 404)。另有一个只出现在 status 里的原因:绑定本身合法,但这一轮它的名字路由没能发布
   (`NameRouteNotPublished`,比如写不了 `llm-name-unresolved` Service,原因见 message),此时
   `accepted: false`;这是暂时的,下一轮会重试,allow list 不跟着它变。
 
@@ -610,6 +611,9 @@ spec:
 `model-binding`(AUTHN 300,在 key-auth 之后)设置 `x-higress-llm-fleet`、移走 `x-higress-llm-model`,
 Envoy 重新选路,请求落到 fleet 的 bound 路由上,之后所有插件用的都是这个 fleet 的规则。每个 fleet 的
 `ai-proxy` 规则带 `modelMapping: {"*": <modelName>}`,引擎和 ai-backend-router 看到的永远是 fleet 自己的名字。
+所以别名只能绑到有 ai-proxy 规则的 fleet 上:`upstreamAuthSecretRef: none` 的 fleet 没有这条规则,别名会被拒。
+不给它补一条不带 key 的 ai-proxy 规则:没配 `apiTokens` 时 ai-proxy 会把客户端自己的 `Authorization`
+(网关发给调用方的 key)原样转给 openresty。
 
 **依赖网关侧**:`higress-llm` 0.1.2 起在所有插件之前剥掉客户端带的 `x-mse-consumer`、`x-higress-llm-fleet`、
 `x-higress-requested-model`;`model-binding` 插件(`FAIL_CLOSE`,全局配置 `{"bindings": {}}`)。

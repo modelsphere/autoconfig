@@ -229,6 +229,10 @@ type GatewaySpec struct {
 	// point at a different Secret, or to "none" for an openresty that needs no key — a
 	// missing default Secret fails the sync rather than quietly publishing a route that will
 	// 401 on its first real request.
+	//
+	// "none" also means the route has no ai-proxy rule, and with it no rewrite of another
+	// model name to this fleet's modelName: an APIConsumer may bind this fleet under its own
+	// modelName only, and a binding under any other name is refused (FleetHasNoModelMapping).
 	// +optional
 	UpstreamAuthSecretRef string `json:"upstreamAuthSecretRef,omitempty"`
 	// AuthConsumers: the key-auth consumers allowed on this fleet's route. The consumer

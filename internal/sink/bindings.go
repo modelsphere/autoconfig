@@ -40,6 +40,12 @@ const (
 	// count it as in effect either. A binding of the fleet's own name needs no name route
 	// and is unaffected.
 	BindingFleetInGatewayNS = "FleetInGatewayNamespace"
+	// BindingFleetNoModelMapping: an alias of a fleet whose route rewrites no model name. The
+	// rewrite to the fleet's modelName is ai-proxy's modelMapping, and a fleet that opts out
+	// of the upstream credential has no ai-proxy rule - so the alias would reach
+	// ai-backend-router and the engine as sent, and answer 404. A binding of the fleet's own
+	// name needs no rewrite and is unaffected.
+	BindingFleetNoModelMapping = "FleetHasNoModelMapping"
 )
 
 // BindingConsumer is one APIConsumer of the gateway.
@@ -73,6 +79,9 @@ type BindingFleet struct {
 	ModelName string // effective, with the default expanded
 	GatewayNS string
 	Public    bool // authConsumers ["*"]
+	// NoModelMapping: the fleet's route has no ai-proxy rule (it opts out of the upstream
+	// credential), so nothing rewrites another name to its modelName.
+	NoModelMapping bool
 }
 
 // Ref is how plans name a fleet: "namespace/name". It is also the value the model-binding
@@ -198,6 +207,13 @@ func PlanBindings(gatewayNS string, consumers []BindingConsumer, fleets []Bindin
 					fmt.Sprintf("fleet %s is in the gateway's own namespace %q, where Higress names "+
 						"routes without a namespace, so a route for the name %q cannot be matched; "+
 						"bind the fleet's own modelName %q, or move the fleet", ref, gatewayNS, m.Name, f.ModelName)))
+				continue
+			}
+			if m.Name != f.ModelName && f.NoModelMapping {
+				verdicts = append(verdicts, refuse(m, BindingFleetNoModelMapping,
+					fmt.Sprintf("fleet %s opts out of the upstream credential, so its route has no "+
+						"ai-proxy rule to rewrite %q to its modelName %q; bind %q instead", ref, m.Name,
+						f.ModelName, f.ModelName)))
 				continue
 			}
 			if m.Name != f.ModelName && aliasesBlocked != "" {

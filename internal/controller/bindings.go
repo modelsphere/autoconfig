@@ -90,6 +90,7 @@ func bindingPlan(ctx context.Context, c client.Reader, gwNS string) (sink.Bindin
 		fviews = append(fviews, sink.BindingFleet{
 			Namespace: f.Namespace, Name: f.Name, ModelName: effectiveModelName(f),
 			GatewayNS: gatewayNamespace(f), Public: isPublicRoute(f),
+			NoModelMapping: f.Spec.Gateway.UpstreamAuthSecretRef == upstreamAuthNone,
 		})
 	}
 	blocked, err := aliasesBlocked(ctx, c, gwNS)
@@ -100,13 +101,15 @@ func bindingPlan(ctx context.Context, c client.Reader, gwNS string) (sink.Bindin
 }
 
 // aliasesBlocked: empty when the gateway can serve a bound name other than a fleet's own -
-// key-auth to guard its name route and model-binding to leave it are both installed -
-// otherwise why not. Both reconcilers get it through bindingPlan, so an alias that cannot be
+// key-auth to guard its name route, model-binding to leave it, and ai-proxy to rewrite the
+// name to the fleet's modelName on the bound route are all installed - otherwise why not.
+// (ai-proxy may be missing where no fleet names an upstream Secret: the fleet tolerates that,
+// but then nothing maps an alias, and the backend answers 404 for it.) Both reconcilers get it through bindingPlan, so an alias that cannot be
 // served is refused for both: the name-route reconciler publishes nothing for it, and the
 // fleet reconciler leaves the consumer on its authConsumers routes. Upgrading autoconfig
 // before the gateway carries the plugin must not cut anyone off.
 func aliasesBlocked(ctx context.Context, c client.Reader, gwNS string) (string, error) {
-	for _, name := range []string{"key-auth", bindingPlugin} {
+	for _, name := range []string{"key-auth", bindingPlugin, "ai-proxy"} {
 		obj := &unstructured.Unstructured{}
 		obj.SetGroupVersionKind(wasmPluginGVK)
 		if err := c.Get(ctx, types.NamespacedName{Namespace: gwNS, Name: name}, obj); err != nil {

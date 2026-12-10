@@ -29,9 +29,13 @@ const (
 	routeNS = "llm-route"
 )
 
+// namedFleet: a fleet that presents an upstream credential, so its route carries the ai-proxy
+// rule that rewrites an alias to its modelName. (The plan reads only the reference; this
+// reconciler never reads the Secret.)
 func namedFleet(name string) *routingv1.ModelFleet {
 	f := fleetFixture()
 	f.Name, f.Spec.ModelName = name, name
+	f.Spec.Gateway.UpstreamAuthSecretRef = "openresty-keys:gateway"
 	return f
 }
 
@@ -84,7 +88,7 @@ func consumerStatus(t *testing.T, c client.Client, name string) routingv1.APICon
 func twoTenants() []client.Object {
 	return []client.Object{
 		namedFleet("qwen-fast"), namedFleet("qwen-slow"),
-		wasmPluginIn(gwNS, "key-auth"), wasmPluginIn(gwNS, bindingPlugin),
+		wasmPluginIn(gwNS, "key-auth"), wasmPluginIn(gwNS, bindingPlugin), wasmPluginIn(gwNS, "ai-proxy"),
 		apiConsumer("tenant-a", modelBinding("qwen", "qwen-fast")),
 		apiConsumer("tenant-b", modelBinding("qwen", "qwen-slow")),
 	}
@@ -171,7 +175,7 @@ func TestNameRoutesSettle(t *testing.T) {
 // Binding a fleet's own name needs no name route; the fleet's direct route serves it.
 func TestOwnModelNameGetsNoNameRoute(t *testing.T) {
 	r, c := newNameReconciler(t, namedFleet("qwen-fast"),
-		wasmPluginIn(gwNS, "key-auth"), wasmPluginIn(gwNS, bindingPlugin),
+		wasmPluginIn(gwNS, "key-auth"), wasmPluginIn(gwNS, bindingPlugin), wasmPluginIn(gwNS, "ai-proxy"),
 		apiConsumer("tenant-a", modelBinding("qwen-fast", "qwen-fast")))
 	reconcileNames(t, r)
 	if _, ok := nameIngress(t, c, "qwen-fast"); ok {
@@ -179,6 +183,26 @@ func TestOwnModelNameGetsNoNameRoute(t *testing.T) {
 	}
 	if st := consumerStatus(t, c, "tenant-a"); len(st.Models) != 1 || !st.Models[0].Accepted {
 		t.Errorf("status = %+v", st.Models)
+	}
+}
+
+// ai-proxy rewrites an alias to the fleet's modelName on the bound route. A gateway without
+// it (allowed where no fleet names an upstream Secret) cannot serve an alias: refused.
+func TestNoAIProxyPublishesNoNameRoute(t *testing.T) {
+	r, c := newNameReconciler(t, namedFleet("qwen-fast"),
+		wasmPluginIn(gwNS, "key-auth"), wasmPluginIn(gwNS, bindingPlugin),
+		apiConsumer("tenant-a", modelBinding("qwen", "qwen-fast")))
+	reconcileNames(t, r)
+	if _, ok := nameIngress(t, c, "qwen"); ok {
+		t.Fatal("name route published without ai-proxy")
+	}
+	st := consumerStatus(t, c, "tenant-a")
+	if len(st.Models) != 1 {
+		t.Fatalf("status.models = %+v", st.Models)
+	}
+	if m := st.Models[0]; m.Accepted || m.Reason != sink.BindingPluginMissing ||
+		!strings.Contains(m.Message, "ai-proxy") {
+		t.Errorf("alias status = %+v, want refused with %s naming ai-proxy", m, sink.BindingPluginMissing)
 	}
 }
 
@@ -213,7 +237,7 @@ func TestNoBindingPluginPublishesNoNameRoute(t *testing.T) {
 // A refused binding is reported, and publishes nothing.
 func TestRefusedBindingIsReported(t *testing.T) {
 	r, c := newNameReconciler(t, namedFleet("qwen-fast"),
-		wasmPluginIn(gwNS, "key-auth"), wasmPluginIn(gwNS, bindingPlugin),
+		wasmPluginIn(gwNS, "key-auth"), wasmPluginIn(gwNS, bindingPlugin), wasmPluginIn(gwNS, "ai-proxy"),
 		apiConsumer("tenant-a", modelBinding("qwen", "no-such-fleet")))
 	reconcileNames(t, r)
 	if _, ok := nameIngress(t, c, "qwen"); ok {
@@ -321,7 +345,7 @@ func TestAliasOfAFleetInTheGatewayNamespaceIsRefused(t *testing.T) {
 	f.Namespace = gwNS
 	tenant := apiConsumer("tenant-a", modelBinding("qwen", "qwen-fast"))
 	tenant.Namespace = gwNS
-	r, c := newNameReconciler(t, f, tenant, wasmPluginIn(gwNS, "key-auth"), wasmPluginIn(gwNS, bindingPlugin))
+	r, c := newNameReconciler(t, f, tenant, wasmPluginIn(gwNS, "key-auth"), wasmPluginIn(gwNS, bindingPlugin), wasmPluginIn(gwNS, "ai-proxy"))
 	reconcileNames(t, r)
 	var ings networkingv1.IngressList
 	if err := c.List(context.Background(), &ings, client.MatchingLabels{nameRouteLabel: "true"}); err != nil {
@@ -391,7 +415,7 @@ func TestNameRouteFollowsTheProgrammedObject(t *testing.T) {
 	impostor.Spec.ConsumerName = "tenant-a"
 	impostor.Status = routingv1.APIConsumerStatus{}
 	r, c := newNameReconciler(t, namedFleet("qwen-fast"), namedFleet("qwen-slow"),
-		wasmPluginIn(gwNS, "key-auth"), wasmPluginIn(gwNS, bindingPlugin),
+		wasmPluginIn(gwNS, "key-auth"), wasmPluginIn(gwNS, bindingPlugin), wasmPluginIn(gwNS, "ai-proxy"),
 		apiConsumer("tenant-a", modelBinding("qwen", "qwen-fast")), impostor)
 	reconcileNames(t, r)
 	binding, _ := ruleFor(t, c, bindingPlugin, nameRouteRef(gwNS, routeNS, "qwen"))

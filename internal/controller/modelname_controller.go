@@ -83,9 +83,10 @@ func (r *ModelNameReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	log := logf.FromContext(ctx)
 	gwNS := req.Namespace
 
-	// An alias needs both plugins: key-auth to guard the name route, model-binding to leave
-	// it. Without either, the plan refuses every alias (BindingPluginMissing), so there is
-	// no name route to publish - and each binding says why.
+	// An alias needs three plugins: key-auth to guard the name route, model-binding to leave
+	// it, ai-proxy to rewrite it to the fleet's modelName. Without any of them, the plan
+	// refuses every alias (BindingPluginMissing), so there is no name route to publish - and
+	// each binding says why.
 	plan, err := bindingPlan(ctx, r.Client, gwNS)
 	if err != nil {
 		return ctrl.Result{}, err

@@ -66,10 +66,13 @@ func fleetWithBindingsOn(t *testing.T, withBindingPlugin bool, objs ...client.Ob
 	t.Helper()
 	f := fleetFixture()
 	f.Spec.Gateway.AuthConsumers = []string{"ops", "tenant-a", "tenant-b"}
+	// An upstream credential, so the route carries the ai-proxy rule that rewrites an alias to
+	// the fleet's modelName: without it an alias is refused (FleetHasNoModelMapping).
+	f.Spec.Gateway.UpstreamAuthSecretRef = "openresty-keys:gateway"
 	base := []client.Object{f,
 		modelRoute("glm-53-h100", "llm-route", "glm-53-h100", 2, true),
 		modelRoute("glm-53-ascend", "llm-route", "glm-53-ascend", 1, true),
-		wasmPlugin("ai-backend-router"),
+		wasmPlugin("ai-backend-router"), wasmPlugin("ai-proxy"), upstreamKeySecret("llm-route"),
 		keyAuthPlugin(map[string]string{"ops": "sk-ops", "tenant-a": "sk-a", "tenant-b": "sk-b"}),
 	}
 	if withBindingPlugin {
@@ -78,6 +81,13 @@ func fleetWithBindingsOn(t *testing.T, withBindingPlugin bool, objs ...client.Ob
 	r, c := newFleetReconciler(t, append(base, objs...)...)
 	reconcileFleet(t, r)
 	return c
+}
+
+func upstreamKeySecret(ns string) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "openresty-keys", Namespace: ns},
+		Data:       map[string][]byte{"gateway": []byte("sk-up")},
+	}
 }
 
 func TestFleetAllowListsFollowBindings(t *testing.T) {
@@ -109,6 +119,7 @@ func TestFleetAllowListsFollowBindings(t *testing.T) {
 func TestFleetConsumerBoundElsewhereIsOffTheFleet(t *testing.T) {
 	other := fleetFixture()
 	other.Name, other.Spec.ModelName = "other", "other-model"
+	other.Spec.Gateway.UpstreamAuthSecretRef = "openresty-keys:gateway"
 	c := fleetWithBindings(t, other, apiConsumer("tenant-a", modelBinding("x", "other")))
 	direct, _ := allowOf(t, c, "llm-route/llm-fleet-glm-5.3")
 	for _, who := range direct {
@@ -171,6 +182,7 @@ func TestFleetAliasInTheGatewayNamespaceKeepsAuthConsumers(t *testing.T) {
 	f := fleetFixture()
 	f.Namespace = "higress-system"
 	f.Spec.Gateway.AuthConsumers = []string{"ops", "tenant-a"}
+	f.Spec.Gateway.UpstreamAuthSecretRef = "openresty-keys:gateway"
 	for i := range f.Spec.Members {
 		f.Spec.Members[i].Backend.ServiceRef = "higress-system/" + f.Spec.Members[i].Backend.ModelRouteRef
 	}
@@ -182,7 +194,8 @@ func TestFleetAliasInTheGatewayNamespaceKeepsAuthConsumers(t *testing.T) {
 		mr.Spec.Nginx.OutputConfigMap = "higress-system/openresty-conf"
 	}
 	r, c := newFleetReconciler(t, f, tenant, h100, ascend,
-		wasmPlugin("ai-backend-router"), wasmPlugin(bindingPlugin),
+		wasmPlugin("ai-backend-router"), wasmPlugin(bindingPlugin), wasmPlugin("ai-proxy"),
+		upstreamKeySecret("higress-system"),
 		keyAuthPlugin(map[string]string{"ops": "sk-ops", "tenant-a": "sk-a"}))
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{
 		NamespacedName: types.NamespacedName{Namespace: f.Namespace, Name: f.Name}}); err != nil {
@@ -204,6 +217,27 @@ func TestFleetAliasInTheGatewayNamespaceKeepsAuthConsumers(t *testing.T) {
 	}
 	if len(got.Status.BoundConsumers) != 0 {
 		t.Errorf("status.boundConsumers = %v, want none", got.Status.BoundConsumers)
+	}
+}
+
+// A fleet that opts out of the upstream credential has no ai-proxy rule, so nothing would
+// rewrite an alias to its modelName and the backend would answer 404. The alias is refused,
+// and the consumer keeps its authConsumers access to the fleet.
+func TestFleetAliasWithoutUpstreamKeyKeepsAuthConsumers(t *testing.T) {
+	f := fleetFixture() // upstreamAuthSecretRef "none"
+	f.Spec.Gateway.AuthConsumers = []string{"ops", "tenant-a"}
+	r, c := newFleetReconciler(t, f, apiConsumer("tenant-a", modelBinding("glm", "glm-5.3")),
+		modelRoute("glm-53-h100", "llm-route", "glm-53-h100", 2, true),
+		modelRoute("glm-53-ascend", "llm-route", "glm-53-ascend", 1, true),
+		wasmPlugin("ai-backend-router"), wasmPlugin(bindingPlugin), wasmPlugin("ai-proxy"),
+		keyAuthPlugin(map[string]string{"ops": "sk-ops", "tenant-a": "sk-a"}))
+	reconcileFleet(t, r)
+	direct, _ := allowOf(t, c, "llm-route/llm-fleet-glm-5.3")
+	if want := []string{"ops", "tenant-a"}; !reflect.DeepEqual(direct, want) {
+		t.Errorf("direct allow = %v, want %v", direct, want)
+	}
+	if bound, _ := allowOf(t, c, "llm-route/llm-fleet-glm-5.3-bound"); len(bound) != 0 {
+		t.Errorf("bound allow = %v, want empty: the alias is not served", bound)
 	}
 }
 
@@ -245,24 +279,7 @@ func TestFleetPublishesItsBoundRoute(t *testing.T) {
 // The engine and ai-backend-router look a request up by the fleet's own name; a bound
 // consumer sent another.
 func TestFleetAIProxyMapsEveryNameToTheFleets(t *testing.T) {
-	c := fleetWithBindings(t, wasmPlugin("ai-proxy"), &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "openresty-keys", Namespace: "llm-route"},
-		Data:       map[string][]byte{"gateway": []byte("sk-up")},
-	})
-	_ = c // the fixture opts out of the upstream key; set one and reconcile again
-	f := fleetFixture()
-	f.Spec.Gateway.UpstreamAuthSecretRef = "openresty-keys:gateway"
-	r, c := newFleetReconciler(t, f,
-		modelRoute("glm-53-h100", "llm-route", "glm-53-h100", 2, true),
-		modelRoute("glm-53-ascend", "llm-route", "glm-53-ascend", 1, true),
-		wasmPlugin("ai-backend-router"), wasmPlugin("ai-proxy"),
-		keyAuthPlugin(map[string]string{"ops": "sk-ops"}),
-		&corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: "openresty-keys", Namespace: "llm-route"},
-			Data:       map[string][]byte{"gateway": []byte("sk-up")},
-		},
-	)
-	reconcileFleet(t, r)
+	c := fleetWithBindings(t, apiConsumer("tenant-a", modelBinding("glm", "glm-5.3")))
 	rule := getPlugin(t, c, "ai-proxy")[0].(map[string]any)
 	mapping, _, _ := unstructured.NestedStringMap(rule, "config", "provider", "modelMapping")
 	if !reflect.DeepEqual(mapping, map[string]string{"*": "glm-5.3"}) {

@@ -285,3 +285,27 @@ func TestPlanAliasOfAFleetInTheGatewayNamespace(t *testing.T) {
 		t.Errorf("bound to = %v, want [tenant-b]: only the own-name binding is in effect", got)
 	}
 }
+
+// An alias of a fleet whose route rewrites no model name (no upstream credential, so no
+// ai-proxy rule) would reach the backend as sent and answer 404. It is refused, and leaves
+// the consumer's authConsumers access alone. The fleet's own name needs no rewrite.
+func TestPlanAliasOfAFleetWithoutModelMapping(t *testing.T) {
+	bare := fast
+	bare.NoModelMapping = true
+	plan := PlanBindings(gw, []BindingConsumer{
+		consumer("tenant-a", bind("qwen", "qwen-fast")),
+		consumer("tenant-b", bind("qwen-fast", "qwen-fast")),
+	}, []BindingFleet{bare}, "")
+	if v := plan.Verdicts["llm-route/tenant-a"][0]; v.Accepted || v.Reason != BindingFleetNoModelMapping {
+		t.Errorf("alias verdict = %+v, want refused with %s", v, BindingFleetNoModelMapping)
+	}
+	if len(plan.NameRoutes) != 0 || len(plan.Bound) != 0 {
+		t.Errorf("name routes = %v, bound = %v, want none", plan.NameRoutes, plan.Bound)
+	}
+	if plan.WithModels["tenant-a"] {
+		t.Error("an alias that cannot be rewritten took tenant-a off authConsumers")
+	}
+	if v := plan.Verdicts["llm-route/tenant-b"][0]; !v.Accepted {
+		t.Errorf("own-name verdict = %+v, want accepted", v)
+	}
+}

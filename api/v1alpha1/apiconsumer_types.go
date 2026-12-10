@@ -64,7 +64,10 @@ type APIConsumerSpec struct {
 	// this namespace, is on another gateway, or is public (authConsumers ["*"]: a public
 	// route carries no trusted caller to bind on); when its name is another fleet's
 	// modelName - a fleet's own name means that fleet, for everyone; or when the name is an
-	// alias and the gateway lacks the model-binding plugin. If every binding is refused, the
+	// alias (not the fleet's own modelName) and it cannot be served: the gateway lacks the
+	// key-auth, model-binding or ai-proxy plugin, the fleet sits in the gateway's own
+	// namespace, or the fleet has no upstream credential (upstreamAuthSecretRef "none"), so
+	// nothing rewrites the alias to its modelName. If every binding is refused, the
 	// consumer keeps its authConsumers grants, as if it had none: bindings that are not in
 	// effect never change an allow list, so someone else deleting a fleet, making it public
 	// or taking its name cannot cut this consumer off its other fleets.
