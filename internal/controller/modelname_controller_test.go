@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"sort"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	routingv1 "autoconfig/api/v1alpha1"
 	"autoconfig/internal/sink"
@@ -311,10 +313,10 @@ func TestNameRouteIsNeverInTheGatewayNamespace(t *testing.T) {
 	}
 }
 
-// "accepted" means in effect on the gateway. A valid alias whose name route could not be
-// published - here its fleet sits in the gateway's own namespace, where a name route cannot
-// be matched - is not in effect, and its status must not say it is.
-func TestUnpublishedNameRouteIsNotReportedAccepted(t *testing.T) {
+// An alias of a fleet in the gateway's own namespace cannot be served: its name route would
+// sit where Higress names routes without a namespace. The plan refuses it, so no route is
+// published and the status says why - with the same verdict the fleet reconciler acts on.
+func TestAliasOfAFleetInTheGatewayNamespaceIsRefused(t *testing.T) {
 	f := namedFleet("qwen-fast")
 	f.Namespace = gwNS
 	tenant := apiConsumer("tenant-a", modelBinding("qwen", "qwen-fast"))
@@ -335,12 +337,50 @@ func TestUnpublishedNameRouteIsNotReportedAccepted(t *testing.T) {
 	if len(obj.Status.Models) != 1 {
 		t.Fatalf("status.models = %+v", obj.Status.Models)
 	}
-	if m := obj.Status.Models[0]; m.Accepted || m.Reason != nameRouteNotPublished ||
+	if m := obj.Status.Models[0]; m.Accepted || m.Reason != sink.BindingFleetInGatewayNS ||
 		!strings.Contains(m.Message, "gateway's own namespace") {
-		t.Errorf("binding status = %+v, want not accepted with %s", m, nameRouteNotPublished)
+		t.Errorf("binding status = %+v, want not accepted with %s", m, sink.BindingFleetInGatewayNS)
 	}
 	if meta.IsStatusConditionTrue(obj.Status.Conditions, condModelsResolved) {
-		t.Error("ModelsResolved true with a binding not in effect")
+		t.Error("ModelsResolved true with a binding refused")
+	}
+}
+
+// "accepted" means in effect on the gateway. A valid alias whose name route could not be
+// published this round - here the dead-end Service cannot be written - is not in effect, and
+// its status must not say it is.
+func TestUnpublishedNameRouteIsNotReportedAccepted(t *testing.T) {
+	s := fleetScheme(t)
+	c := ctrlfake.NewClientBuilder().WithScheme(s).WithObjects(twoTenants()...).
+		WithStatusSubresource(&routingv1.APIConsumer{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*corev1.Service); ok {
+					return errors.New("services is forbidden")
+				}
+				return cl.Create(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &ModelNameReconciler{Client: c, Scheme: s}
+	reconcileNames(t, r)
+	if _, ok := nameIngress(t, c, "qwen"); ok {
+		t.Fatal("a name route was published with no dead-end Service to point at")
+	}
+	for _, name := range []string{"tenant-a", "tenant-b"} {
+		var obj routingv1.APIConsumer
+		if err := c.Get(context.Background(), types.NamespacedName{Namespace: routeNS, Name: name}, &obj); err != nil {
+			t.Fatal(err)
+		}
+		if len(obj.Status.Models) != 1 {
+			t.Fatalf("%s: status.models = %+v", name, obj.Status.Models)
+		}
+		if m := obj.Status.Models[0]; m.Accepted || m.Reason != nameRouteNotPublished ||
+			!strings.Contains(m.Message, "services is forbidden") {
+			t.Errorf("%s: binding status = %+v, want not accepted with %s", name, m, nameRouteNotPublished)
+		}
+		if meta.IsStatusConditionTrue(obj.Status.Conditions, condModelsResolved) {
+			t.Errorf("%s: ModelsResolved true with a binding not in effect", name)
+		}
 	}
 }
 

@@ -33,6 +33,13 @@ const (
 	// its name route, model-binding to leave it). A binding of a fleet's own name needs
 	// neither and is unaffected.
 	BindingPluginMissing = "BindingPluginMissing"
+	// BindingFleetInGatewayNS: an alias of a fleet that lives in the gateway's own namespace.
+	// Higress names the routes of Ingresses there without the namespace, so a name route
+	// (which lives with its fleets) could not be matched by its "<ns>/<name>" rules. Decided
+	// in the plan, not by the name-route reconciler alone, so the fleet reconciler does not
+	// count it as in effect either. A binding of the fleet's own name needs no name route
+	// and is unaffected.
+	BindingFleetInGatewayNS = "FleetInGatewayNamespace"
 )
 
 // BindingConsumer is one APIConsumer of the gateway.
@@ -184,6 +191,13 @@ func PlanBindings(gatewayNS string, consumers []BindingConsumer, fleets []Bindin
 				verdicts = append(verdicts, refuse(m, BindingNameIsAnotherFleet,
 					fmt.Sprintf("%q is the modelName of fleet %s; a fleet's own name means that "+
 						"fleet for every caller", m.Name, owner)))
+				continue
+			}
+			if m.Name != f.ModelName && f.Namespace == gatewayNS {
+				verdicts = append(verdicts, refuse(m, BindingFleetInGatewayNS,
+					fmt.Sprintf("fleet %s is in the gateway's own namespace %q, where Higress names "+
+						"routes without a namespace, so a route for the name %q cannot be matched; "+
+						"bind the fleet's own modelName %q, or move the fleet", ref, gatewayNS, m.Name, f.ModelName)))
 				continue
 			}
 			if m.Name != f.ModelName && aliasesBlocked != "" {

@@ -116,12 +116,9 @@ func (r *ModelNameReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		errs = append(errs, fmt.Sprintf("%q: %s", name, why))
 	}
 	for _, name := range names {
+		// Never gwNS: the plan refuses an alias of a fleet in the gateway's own namespace
+		// (sink.BindingFleetInGatewayNS), so no bound fleet of a name route lives there.
 		ns := nameRouteNamespace(desired[name])
-		if ns == gwNS {
-			skip(name, fmt.Sprintf("its fleets are in the gateway's own namespace %q, where Higress "+
-				"names routes without a namespace; a name route cannot be matched there", gwNS))
-			continue
-		}
 		if _, done := serviceOK[ns]; !done {
 			serviceOK[ns] = r.ensureUnresolvedService(ctx, ns)
 		}

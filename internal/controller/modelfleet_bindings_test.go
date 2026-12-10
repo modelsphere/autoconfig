@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
@@ -160,6 +161,49 @@ func TestFleetAliasWithoutThePluginKeepsAuthConsumers(t *testing.T) {
 	}
 	if bound, _ := allowOf(t, c, "llm-route/llm-fleet-glm-5.3-bound"); len(bound) != 0 {
 		t.Errorf("bound allow = %v, want empty: the alias is not served", bound)
+	}
+}
+
+// An alias of a fleet in the gateway's own namespace cannot be served (its name route could
+// not be matched there), so it must not take the consumer off the fleet's direct route: the
+// fleet reconciler sees the plan's refusal, not just the name-route reconciler's status.
+func TestFleetAliasInTheGatewayNamespaceKeepsAuthConsumers(t *testing.T) {
+	f := fleetFixture()
+	f.Namespace = "higress-system"
+	f.Spec.Gateway.AuthConsumers = []string{"ops", "tenant-a"}
+	for i := range f.Spec.Members {
+		f.Spec.Members[i].Backend.ServiceRef = "higress-system/" + f.Spec.Members[i].Backend.ModelRouteRef
+	}
+	tenant := apiConsumer("tenant-a", modelBinding("glm", "glm-5.3"))
+	tenant.Namespace = "higress-system"
+	h100 := modelRoute("glm-53-h100", "higress-system", "glm-53-h100", 2, true)
+	ascend := modelRoute("glm-53-ascend", "higress-system", "glm-53-ascend", 1, true)
+	for _, mr := range []*routingv1.ModelRoute{h100, ascend} {
+		mr.Spec.Nginx.OutputConfigMap = "higress-system/openresty-conf"
+	}
+	r, c := newFleetReconciler(t, f, tenant, h100, ascend,
+		wasmPlugin("ai-backend-router"), wasmPlugin(bindingPlugin),
+		keyAuthPlugin(map[string]string{"ops": "sk-ops", "tenant-a": "sk-a"}))
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: f.Namespace, Name: f.Name}}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	direct, ok := allowOf(t, c, "higress-system/llm-fleet-glm-5.3")
+	if !ok {
+		t.Fatal("no key-auth rule on the direct route")
+	}
+	if want := []string{"ops", "tenant-a"}; !reflect.DeepEqual(direct, want) {
+		t.Errorf("direct allow = %v, want %v", direct, want)
+	}
+	if bound, _ := allowOf(t, c, "higress-system/llm-fleet-glm-5.3-bound"); len(bound) != 0 {
+		t.Errorf("bound allow = %v, want empty: the alias is not served", bound)
+	}
+	var got routingv1.ModelFleet
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: f.Namespace, Name: f.Name}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Status.BoundConsumers) != 0 {
+		t.Errorf("status.boundConsumers = %v, want none", got.Status.BoundConsumers)
 	}
 }
 

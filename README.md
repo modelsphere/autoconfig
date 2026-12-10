@@ -593,8 +593,11 @@ spec:
   (`FleetNotFound`)、在别的网关(`FleetOnAnotherGateway`)、是公开路由 `["*"]`(`FleetIsPublic`,公开路由上
   没有经过认证的调用方可绑)、名字是另一个 fleet 的 `modelName`(`NameIsAnotherFleet`)、同一个 consumer 名被
   两个对象占用(`ConsumerNameConflict`)、网关缺 `model-binding` 插件(`BindingPluginMissing`,只影响
-  别名;绑 fleet 自己的 `modelName` 不需要插件)。另有一个只出现在 status 里的原因:绑定本身合法,但这一轮
-  它的名字路由没能发布(`NameRouteNotPublished`,原因见 message),此时 `accepted: false`。
+  别名;绑 fleet 自己的 `modelName` 不需要插件)、别名绑到网关自己 ns 里的 fleet(`FleetInGatewayNamespace`:
+  Higress 给网关 ns 里的 Ingress 起路由名时不带 ns,名字路由的 `<ns>/<name>` 规则匹配不上;绑 fleet 自己的
+  `modelName` 不受影响)。另有一个只出现在 status 里的原因:绑定本身合法,但这一轮它的名字路由没能发布
+  (`NameRouteNotPublished`,比如写不了 `llm-name-unresolved` Service,原因见 message),此时
+  `accepted: false`;这是暂时的,下一轮会重试,allow list 不跟着它变。
 
 **网关上是什么样(两段路由,fleet 仍是所有按 fleet 配置的单位):**
 

@@ -249,3 +249,39 @@ func TestPlanAliasesBlockedWithoutThePlugin(t *testing.T) {
 		t.Error("tenant-b's own-name binding is in effect, so authConsumers no longer applies")
 	}
 }
+
+// An alias of a fleet in the gateway's own namespace cannot be served: its name route would
+// have to live there, where Higress names routes without a namespace and the route's
+// "<ns>/<name>" rules never match. It is refused in the plan, so the fleet reconciler does
+// not count it as in effect either - the consumer keeps its authConsumers access. A binding
+// of the fleet's own name needs no name route and stays in effect.
+func TestPlanAliasOfAFleetInTheGatewayNamespace(t *testing.T) {
+	inGW := BindingFleet{Namespace: gw, Name: "qwen-fast", ModelName: "qwen-fast", GatewayNS: gw}
+	tenant := func(name string, models ...BindingSpec) BindingConsumer {
+		return BindingConsumer{Key: gw + "/" + name, Namespace: gw, Consumer: name, Models: models,
+			Programmed: true}
+	}
+	plan := PlanBindings(gw, []BindingConsumer{
+		tenant("tenant-a", bind("qwen", "qwen-fast")),
+		tenant("tenant-b", bind("qwen", "qwen-fast"), bind("qwen-fast", "qwen-fast")),
+	}, []BindingFleet{inGW}, "")
+	if v := plan.Verdicts[gw+"/tenant-a"][0]; v.Accepted || v.Reason != BindingFleetInGatewayNS {
+		t.Errorf("alias verdict = %+v, want refused with %s", v, BindingFleetInGatewayNS)
+	}
+	if len(plan.NameRoutes) != 0 || len(plan.Bound) != 0 {
+		t.Errorf("name routes = %v, bound = %v, want none", plan.NameRoutes, plan.Bound)
+	}
+	if plan.WithModels["tenant-a"] {
+		t.Error("an alias that cannot be served took tenant-a off authConsumers")
+	}
+	// tenant-a by authConsumers, tenant-b by binding the fleet's own name.
+	if got := plan.DirectAllow(inGW.Ref(), []string{"tenant-a"}); !reflect.DeepEqual(got, []string{"tenant-a", "tenant-b"}) {
+		t.Errorf("direct allow = %v, want [tenant-a tenant-b]", got)
+	}
+	if v := plan.Verdicts[gw+"/tenant-b"][1]; !v.Accepted {
+		t.Errorf("own-name verdict = %+v, want accepted", v)
+	}
+	if got := plan.BoundTo(inGW.Ref()); !reflect.DeepEqual(got, []string{"tenant-b"}) {
+		t.Errorf("bound to = %v, want [tenant-b]: only the own-name binding is in effect", got)
+	}
+}
