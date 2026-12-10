@@ -568,6 +568,79 @@ Higress controller 根本不下发 `defaultConfig`,空规则到达插件时全�
 和这次摘 `matchRules` 同一种拆法。在 chart 还在渲染、而 `APIConsumer` 一个都没建的中间状态下,
 上面第二条规则保证这个 controller 不会去动那份名单。
 
+### 按调用方绑定模型名(`spec.models`)
+
+同一个名字对不同调用方可以指不同的 fleet,同一个 fleet 对不同调用方也可以叫不同的名字:
+
+```yaml
+kind: APIConsumer
+metadata: {name: tenant-a, namespace: llm-route}
+spec:
+  credentialsSecretRef: tenant-a-keys
+  models:                                  # 名字在本对象内唯一(API server 校验)
+  - {name: qwen,        fleet: qwen-fast}  # tenant-b 可以把 qwen 绑到 qwen-slow
+  - {name: qwen3.5-35b, fleet: qwen-fast}  # 同一个 fleet 的另一个名字
+```
+
+- **不写(或为空)**:和以前完全一样,按各 fleet 的 `gateway.authConsumers` 用 fleet 自己的 `modelName` 调。
+  空列表不能表示「什么都不能调」:客户端写回一个空列表,读回来就是没有这个字段。
+- **写了,且至少一条生效**:这个调用方**只能**用它绑的名字,`authConsumers` 对它不再生效;fleet 自己的
+  `modelName` 也要绑了才能用。
+- **写了,但全部被拒**:和不写一样,`authConsumers` 照旧生效。没生效的绑定不改变任何 allow list ——
+  否则别人删了一个 fleet、把它改成公开、或者新建了一个同名的 fleet,都会让这个调用方在**所有** fleet 上
+  401,不只是那一个名字。被拒的原因照样写在 `status.models` 里。
+- **拒绝**(写在 `status.models`,`ModelsResolved=False`,被拒的绑定哪儿也不路由):fleet 不在本 ns
+  (`FleetNotFound`)、在别的网关(`FleetOnAnotherGateway`)、是公开路由 `["*"]`(`FleetIsPublic`,公开路由上
+  没有经过认证的调用方可绑)、名字是另一个 fleet 的 `modelName`(`NameIsAnotherFleet`)、同一个 consumer 名被
+  两个对象占用(`ConsumerNameConflict`)。下面三条只拒**别名**(不是 fleet 自己 `modelName` 的名字),绑 fleet
+  自己的 `modelName` 不受影响:网关缺 `key-auth`、`model-binding` 或 `ai-proxy` 插件(`BindingPluginMissing`)、
+  fleet 在网关自己的 ns 里(`FleetInGatewayNamespace`:Higress 给网关 ns 里的 Ingress 起路由名时不带 ns,
+  名字路由的 `<ns>/<name>` 规则匹配不上)、fleet 写了 `upstreamAuthSecretRef: none`(`FleetHasNoModelMapping`:
+  没有 ai-proxy 规则,也就没有 `modelMapping` 把别名换成 fleet 的 `modelName`,ai-backend-router 会回 404)。另有一个只出现在 status 里的原因:绑定本身合法,但这一轮它的名字路由没能发布
+  (`NameRouteNotPublished`,比如写不了 `llm-name-unresolved` Service,原因见 message),此时
+  `accepted: false`;这是暂时的,下一轮会重试,allow list 不跟着它变。
+
+**网关上是什么样(两段路由,fleet 仍是所有按 fleet 配置的单位):**
+
+| 对象 | 谁写 | 作用 |
+|---|---|---|
+| `llm-fleet-<fleet>`(已有) | fleet reconciler | 匹配 `x-higress-llm-model: <modelName>`;key-auth 放 `authConsumers` 里**没有**绑定的 + 绑了这个 fleet 自己名字的 |
+| `llm-fleet-<fleet>-bound` | fleet reconciler | 匹配 `x-higress-llm-fleet: <ns>/<fleet>`,后端同上;key-auth 只放用别的名字绑了这个 fleet 的。公开 fleet 没有这一条 |
+| `<fleet 所在 ns>/llm-name-<hash>` | name-route reconciler(每个网关一份,用 `routing.modelsphere.dev/gateway` 标签认领) | 每个「不是任何 fleet 的 modelName」的绑定名一条:匹配名字;key-auth 放绑了这个名字的;`model-binding` 规则把每个调用方映射到它的 fleet。**后端是没有 endpoint 的 `llm-name-unresolved`**:还停在这条路由上的请求没被解析过,ai-proxy 也没换 key,绝不能到引擎 |
+
+`model-binding`(AUTHN 300,在 key-auth 之后)设置 `x-higress-llm-fleet`、移走 `x-higress-llm-model`,
+Envoy 重新选路,请求落到 fleet 的 bound 路由上,之后所有插件用的都是这个 fleet 的规则。每个 fleet 的
+`ai-proxy` 规则带 `modelMapping: {"*": <modelName>}`,引擎和 ai-backend-router 看到的永远是 fleet 自己的名字。
+所以别名只能绑到有 ai-proxy 规则的 fleet 上:`upstreamAuthSecretRef: none` 的 fleet 没有这条规则,别名会被拒。
+不给它补一条不带 key 的 ai-proxy 规则:没配 `apiTokens` 时 ai-proxy 会把客户端自己的 `Authorization`
+(网关发给调用方的 key)原样转给 openresty。
+
+**依赖网关侧**:`higress-llm` 0.1.2 起在所有插件之前剥掉客户端带的 `x-mse-consumer`、`x-higress-llm-fleet`、
+`x-higress-requested-model`;`model-binding` 插件(`FAIL_CLOSE`,全局配置 `{"bindings": {}}`)。
+顺序和 fleet 一样:**先写规则再建路由,先撤路由再撤规则**。
+
+- **名字路由不能放在网关自己的 namespace**:Higress 给 system namespace 里的 Ingress 生成的路由名不带
+  namespace,写成 `higress-system/<名字>` 的 match rule 永远匹配不上 —— 那条路由就没有 key-auth、也没有绑定。
+  所以名字路由和它的 dead-end Service 放在目标 fleet 的 namespace。
+- **只有「网关真正装了它的 key」的对象说了算**:`Programmed=True` 且 `status.consumerName` 等于它的名字。
+  两个对象抢同一个 consumer 名时,consumer reconciler 保留在位的那个;另一个的绑定一律
+  `ConsumerNotProgrammed`,既不能改这个 consumer 的流量去向,也不能把它从 allow list 上拿掉。
+- **绑定本身就是授权**:能写某个 namespace 的 `APIConsumer`,就能把这个调用方绑到该 namespace 的任意非公开
+  fleet,不需要 fleet 的 `authConsumers` 同意。APIConsumer 的写权限因此是一道授权边界,RBAC 要按这个给。
+  fleet 一侧在 `status.boundConsumers` 里能看到谁通过绑定能调它。
+- **绑定不能跨 namespace**:`fleet` 只在调用方自己的 namespace 里找。这也是上一条授权的边界。
+- **`gateway.authConsumers` 已标为 deprecated**:有生效绑定的调用方不看它,它只能放人、拦不住人。它还留着,
+  是因为有两件事绑定还表达不了:公开路由 `["*"]`(绑到公开 fleet 会被拒),以及跨 namespace 授权
+  (key-auth 的 consumer 是全网关的,`authConsumers` 可以写另一个 namespace 里的 APIConsumer 的名字)。**替换或重命名一个被绑定的 fleet:先建、再切、最后删。** `metadata.name` 改不了,重命名就是删了再建;绑定
+指向的是 `<namespace>/<metadata.name>`,先删再建会让所有绑了它的调用方在中间这段时间 `FleetNotFound`。
+
+1. 用新的对象名建新 fleet,`modelName` 先用一个临时名(同一网关上 `modelName` 必须唯一,和旧 fleet 重名会被拒)。
+2. 把每个调用方 `spec.models[].fleet` 改指新对象(看旧 fleet 的 `status.boundConsumers` 找全)。绑定名不变,客户端无感。
+3. 旧 fleet 排空后,把 `modelName` 挪到新 fleet,再删旧的。
+
+需要两个 CRD 都在:没有 APIConsumer CRD 时
+fleet 只看 `authConsumers`,也不 watch APIConsumer。
+
 ## 消费方接入
 
 autoconfig 只负责把配置**写进已有的 ConfigMap**(不创建 chart、不创建 ConfigMap);消费方各自 chart 建初始

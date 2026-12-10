@@ -80,6 +80,25 @@ func TestKeyAuthWatchWanted(t *testing.T) {
 	}
 }
 
+// The name-route reconciler watches both binding kinds, so it is registered only when both
+// CRDs are served. ModelFleet without APIConsumer is a real state (CRDs from an older chart):
+// registering it there blocks the cache sync and crash-loops the manager.
+func TestNameRoutesWanted(t *testing.T) {
+	for _, tc := range []struct {
+		served map[string]bool
+		want   bool
+	}{
+		{map[string]bool{"ModelRoute": true}, false},
+		{map[string]bool{"ModelRoute": true, "ModelFleet": true}, false},
+		{map[string]bool{"ModelRoute": true, "APIConsumer": true}, false},
+		{map[string]bool{"ModelRoute": true, "ModelFleet": true, "APIConsumer": true}, true},
+	} {
+		if got := nameRoutesWanted(tc.served); got != tc.want {
+			t.Errorf("nameRoutesWanted(%v) = %v, want %v", tc.served, got, tc.want)
+		}
+	}
+}
+
 // A discovery failure for a group this project does not own must not stop the binary. The
 // gate's own plumbing used to return the error, which aborted startup - so one flaky call
 // crash-looped the pod and took ModelRoute down with it, the exact outcome the gate exists to
