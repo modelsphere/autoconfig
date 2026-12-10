@@ -56,6 +56,13 @@ func allowOf(t *testing.T, c client.Client, ingressRef string) ([]string, bool) 
 
 func fleetWithBindings(t *testing.T, objs ...client.Object) client.Client {
 	t.Helper()
+	return fleetWithBindingsOn(t, true, objs...)
+}
+
+// fleetWithBindingsOn: withBindingPlugin says whether the gateway carries the model-binding
+// plugin an alias needs.
+func fleetWithBindingsOn(t *testing.T, withBindingPlugin bool, objs ...client.Object) client.Client {
+	t.Helper()
 	f := fleetFixture()
 	f.Spec.Gateway.AuthConsumers = []string{"ops", "tenant-a", "tenant-b"}
 	base := []client.Object{f,
@@ -63,6 +70,9 @@ func fleetWithBindings(t *testing.T, objs ...client.Object) client.Client {
 		modelRoute("glm-53-ascend", "llm-route", "glm-53-ascend", 1, true),
 		wasmPlugin("ai-backend-router"),
 		keyAuthPlugin(map[string]string{"ops": "sk-ops", "tenant-a": "sk-a", "tenant-b": "sk-b"}),
+	}
+	if withBindingPlugin {
+		base = append(base, wasmPlugin(bindingPlugin))
 	}
 	r, c := newFleetReconciler(t, append(base, objs...)...)
 	reconcileFleet(t, r)
@@ -107,6 +117,49 @@ func TestFleetConsumerBoundElsewhereIsOffTheFleet(t *testing.T) {
 	}
 	if bound, _ := allowOf(t, c, "llm-route/llm-fleet-glm-5.3-bound"); len(bound) != 0 {
 		t.Fatalf("bound allow = %v, want empty", bound)
+	}
+}
+
+// The fleet's owner sees who reaches the fleet through a binding - under its own name or
+// another - because a binding grants access without appearing in authConsumers. A refused
+// binding and a consumer without bindings are not listed.
+func TestFleetStatusListsBoundConsumers(t *testing.T) {
+	c := fleetWithBindings(t,
+		apiConsumer("ops"),
+		apiConsumer("tenant-a", modelBinding("glm", "glm-5.3")),     // an alias
+		apiConsumer("tenant-b", modelBinding("glm-5.3", "glm-5.3")), // the fleet's own name
+		apiConsumer("tenant-c", modelBinding("glm", "glm-fat")),     // refused
+	)
+	var fleet routingv1.ModelFleet
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "llm-route", Name: "glm-5.3"}, &fleet); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"tenant-a", "tenant-b"}; !reflect.DeepEqual(fleet.Status.BoundConsumers, want) {
+		t.Errorf("status.boundConsumers = %v, want %v", fleet.Status.BoundConsumers, want)
+	}
+}
+
+// A consumer whose bindings are all refused keeps its authConsumers access: a binding that
+// is not in effect must not change an allow list. Here the bound fleet does not exist (a
+// typo, or someone deleted it) - one team's change must not cut tenant-a off this fleet.
+func TestFleetAllRefusedBindingsKeepAuthConsumers(t *testing.T) {
+	c := fleetWithBindings(t, apiConsumer("tenant-a", modelBinding("glm", "glm-fat")))
+	direct, _ := allowOf(t, c, "llm-route/llm-fleet-glm-5.3")
+	if want := []string{"ops", "tenant-a", "tenant-b"}; !reflect.DeepEqual(direct, want) {
+		t.Errorf("direct allow = %v, want %v", direct, want)
+	}
+}
+
+// Autoconfig upgraded before the gateway carries the model-binding plugin: an alias cannot
+// be served, so it must not take the consumer off the fleets it already reaches.
+func TestFleetAliasWithoutThePluginKeepsAuthConsumers(t *testing.T) {
+	c := fleetWithBindingsOn(t, false, apiConsumer("tenant-a", modelBinding("glm", "glm-5.3")))
+	direct, _ := allowOf(t, c, "llm-route/llm-fleet-glm-5.3")
+	if want := []string{"ops", "tenant-a", "tenant-b"}; !reflect.DeepEqual(direct, want) {
+		t.Errorf("direct allow = %v, want %v", direct, want)
+	}
+	if bound, _ := allowOf(t, c, "llm-route/llm-fleet-glm-5.3-bound"); len(bound) != 0 {
+		t.Errorf("bound allow = %v, want empty: the alias is not served", bound)
 	}
 }
 

@@ -584,12 +584,17 @@ spec:
 
 - **不写(或为空)**:和以前完全一样,按各 fleet 的 `gateway.authConsumers` 用 fleet 自己的 `modelName` 调。
   空列表不能表示「什么都不能调」:客户端写回一个空列表,读回来就是没有这个字段。
-- **写了**:这个调用方**只能**用它绑的名字,`authConsumers` 对它不再生效;fleet 自己的 `modelName`
-  也要绑了才能用。
+- **写了,且至少一条生效**:这个调用方**只能**用它绑的名字,`authConsumers` 对它不再生效;fleet 自己的
+  `modelName` 也要绑了才能用。
+- **写了,但全部被拒**:和不写一样,`authConsumers` 照旧生效。没生效的绑定不改变任何 allow list ——
+  否则别人删了一个 fleet、把它改成公开、或者新建了一个同名的 fleet,都会让这个调用方在**所有** fleet 上
+  401,不只是那一个名字。被拒的原因照样写在 `status.models` 里。
 - **拒绝**(写在 `status.models`,`ModelsResolved=False`,被拒的绑定哪儿也不路由):fleet 不在本 ns
   (`FleetNotFound`)、在别的网关(`FleetOnAnotherGateway`)、是公开路由 `["*"]`(`FleetIsPublic`,公开路由上
   没有经过认证的调用方可绑)、名字是另一个 fleet 的 `modelName`(`NameIsAnotherFleet`)、同一个 consumer 名被
-  两个对象占用(`ConsumerNameConflict`)、网关缺 `model-binding` 插件(`BindingPluginMissing`)。
+  两个对象占用(`ConsumerNameConflict`)、网关缺 `model-binding` 插件(`BindingPluginMissing`,只影响
+  别名;绑 fleet 自己的 `modelName` 不需要插件)。另有一个只出现在 status 里的原因:绑定本身合法,但这一轮
+  它的名字路由没能发布(`NameRouteNotPublished`,原因见 message),此时 `accepted: false`。
 
 **网关上是什么样(两段路由,fleet 仍是所有按 fleet 配置的单位):**
 
@@ -614,7 +619,19 @@ Envoy 重新选路,请求落到 fleet 的 bound 路由上,之后所有插件用�
   两个对象抢同一个 consumer 名时,consumer reconciler 保留在位的那个;另一个的绑定一律
   `ConsumerNotProgrammed`,既不能改这个 consumer 的流量去向,也不能把它从 allow list 上拿掉。
 - **绑定本身就是授权**:能写某个 namespace 的 `APIConsumer`,就能把这个调用方绑到该 namespace 的任意非公开
-  fleet,不需要 fleet 的 `authConsumers` 同意。APIConsumer 的写权限因此是一道授权边界,RBAC 要按这个给。需要两个 CRD 都在:没有 APIConsumer CRD 时
+  fleet,不需要 fleet 的 `authConsumers` 同意。APIConsumer 的写权限因此是一道授权边界,RBAC 要按这个给。
+  fleet 一侧在 `status.boundConsumers` 里能看到谁通过绑定能调它。
+- **绑定不能跨 namespace**:`fleet` 只在调用方自己的 namespace 里找。这也是上一条授权的边界。
+- **`gateway.authConsumers` 已标为 deprecated**:有生效绑定的调用方不看它,它只能放人、拦不住人。它还留着,
+  是因为有两件事绑定还表达不了:公开路由 `["*"]`(绑到公开 fleet 会被拒),以及跨 namespace 授权
+  (key-auth 的 consumer 是全网关的,`authConsumers` 可以写另一个 namespace 里的 APIConsumer 的名字)。**替换或重命名一个被绑定的 fleet:先建、再切、最后删。** `metadata.name` 改不了,重命名就是删了再建;绑定
+指向的是 `<namespace>/<metadata.name>`,先删再建会让所有绑了它的调用方在中间这段时间 `FleetNotFound`。
+
+1. 用新的对象名建新 fleet,`modelName` 先用一个临时名(同一网关上 `modelName` 必须唯一,和旧 fleet 重名会被拒)。
+2. 把每个调用方 `spec.models[].fleet` 改指新对象(看旧 fleet 的 `status.boundConsumers` 找全)。绑定名不变,客户端无感。
+3. 旧 fleet 排空后,把 `modelName` 挪到新 fleet,再删旧的。
+
+需要两个 CRD 都在:没有 APIConsumer CRD 时
 fleet 只看 `authConsumers`,也不 watch APIConsumer。
 
 ## 消费方接入

@@ -5,6 +5,8 @@ import (
 	"fmt"
 
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -90,7 +92,32 @@ func bindingPlan(ctx context.Context, c client.Reader, gwNS string) (sink.Bindin
 			GatewayNS: gatewayNamespace(f), Public: isPublicRoute(f),
 		})
 	}
-	return sink.PlanBindings(gwNS, views, fviews), nil
+	blocked, err := aliasesBlocked(ctx, c, gwNS)
+	if err != nil {
+		return sink.BindingPlan{}, err
+	}
+	return sink.PlanBindings(gwNS, views, fviews, blocked), nil
+}
+
+// aliasesBlocked: empty when the gateway can serve a bound name other than a fleet's own -
+// key-auth to guard its name route and model-binding to leave it are both installed -
+// otherwise why not. Both reconcilers get it through bindingPlan, so an alias that cannot be
+// served is refused for both: the name-route reconciler publishes nothing for it, and the
+// fleet reconciler leaves the consumer on its authConsumers routes. Upgrading autoconfig
+// before the gateway carries the plugin must not cut anyone off.
+func aliasesBlocked(ctx context.Context, c client.Reader, gwNS string) (string, error) {
+	for _, name := range []string{"key-auth", bindingPlugin} {
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(wasmPluginGVK)
+		if err := c.Get(ctx, types.NamespacedName{Namespace: gwNS, Name: name}, obj); err != nil {
+			if isAbsent(err) {
+				return fmt.Sprintf("the %s plugin is not installed in %q; a name other than "+
+					"the fleet's own cannot be served without it", name, gwNS), nil
+			}
+			return "", fmt.Errorf("get WasmPlugin %s/%s: %w", gwNS, name, err)
+		}
+	}
+	return "", nil
 }
 
 // consumerBindingChanged: the APIConsumer updates that can change a binding plan - its spec,

@@ -28,7 +28,7 @@ func TestPlanSameNameDifferentFleets(t *testing.T) {
 	plan := PlanBindings(gw, []BindingConsumer{
 		consumer("tenant-a", bind("qwen", "qwen-fast"), bind("qwen3.5-35b", "qwen-fast")),
 		consumer("tenant-b", bind("qwen", "qwen-slow"), bind("qwen-3.5-35b-a3b", "qwen-fast")),
-	}, fleets)
+	}, fleets, "")
 
 	want := map[string]map[string]string{
 		"qwen":             {"tenant-a": "llm-route/qwen-fast", "tenant-b": "llm-route/qwen-slow"},
@@ -55,7 +55,7 @@ func TestPlanSameNameDifferentFleets(t *testing.T) {
 
 // Binding a fleet's own name needs no name route: the consumer joins the direct route.
 func TestPlanOwnModelNameJoinsTheDirectRoute(t *testing.T) {
-	plan := PlanBindings(gw, []BindingConsumer{consumer("tenant-a", bind("qwen-fast", "qwen-fast"))}, fleets)
+	plan := PlanBindings(gw, []BindingConsumer{consumer("tenant-a", bind("qwen-fast", "qwen-fast"))}, fleets, "")
 	if len(plan.NameRoutes) != 0 {
 		t.Errorf("name routes = %v, want none", plan.NameRoutes)
 	}
@@ -74,7 +74,7 @@ func TestPlanRefusals(t *testing.T) {
 		bind("c", "open"),
 		bind("qwen-slow", "qwen-fast"), // another fleet's own name
 		bind("ok", "qwen-fast"),
-	)}, fleets)
+	)}, fleets, "")
 	want := []string{BindingFleetNotFound, BindingFleetOtherGateway, BindingFleetPublic, BindingNameIsAnotherFleet, ""}
 	got := plan.Verdicts["llm-route/tenant-a"]
 	if len(got) != len(want) {
@@ -103,7 +103,7 @@ func TestPlanRefusals(t *testing.T) {
 func TestPlanFleetIsLookedUpInTheConsumersNamespace(t *testing.T) {
 	c := BindingConsumer{Key: "team-x/tenant-a", Namespace: "team-x", Consumer: "tenant-a",
 		Models: []BindingSpec{bind("qwen", "qwen-fast")}, Programmed: true}
-	plan := PlanBindings(gw, []BindingConsumer{c}, fleets)
+	plan := PlanBindings(gw, []BindingConsumer{c}, fleets, "")
 	if v := plan.Verdicts["team-x/tenant-a"][0]; v.Accepted || v.Reason != BindingFleetNotFound {
 		t.Errorf("verdict = %+v", v)
 	}
@@ -116,7 +116,7 @@ func TestPlanOnlyTheProgrammedObjectSpeaksForAConsumer(t *testing.T) {
 	incumbent := consumer("tenant-a", bind("qwen", "qwen-fast"))
 	impostor := BindingConsumer{Key: "llm-route/aaa-impostor", Namespace: "llm-route", Consumer: "tenant-a",
 		Models: []BindingSpec{bind("qwen", "qwen-slow")}}
-	plan := PlanBindings(gw, []BindingConsumer{impostor, incumbent}, fleets)
+	plan := PlanBindings(gw, []BindingConsumer{impostor, incumbent}, fleets, "")
 	if got := plan.NameRoutes["qwen"]["tenant-a"]; got != "llm-route/qwen-fast" {
 		t.Errorf("tenant-a's qwen = %q, want the incumbent's fleet", got)
 	}
@@ -126,7 +126,7 @@ func TestPlanOnlyTheProgrammedObjectSpeaksForAConsumer(t *testing.T) {
 	}
 
 	// An impostor alone, with bindings, must not take the consumer off its fleets.
-	plan = PlanBindings(gw, []BindingConsumer{impostor}, fleets)
+	plan = PlanBindings(gw, []BindingConsumer{impostor}, fleets, "")
 	if plan.WithModels["tenant-a"] {
 		t.Error("an unprogrammed object's bindings took tenant-a off authConsumers")
 	}
@@ -141,7 +141,7 @@ func TestPlanConsumerNameConflict(t *testing.T) {
 	a := consumer("tenant-a", bind("qwen", "qwen-fast"))
 	b := BindingConsumer{Key: "llm-route/zz-other", Namespace: "llm-route", Consumer: "tenant-a",
 		Models: []BindingSpec{bind("qwen", "qwen-slow")}, Programmed: true}
-	plan := PlanBindings(gw, []BindingConsumer{b, a}, fleets)
+	plan := PlanBindings(gw, []BindingConsumer{b, a}, fleets, "")
 	if got := plan.NameRoutes["qwen"]["tenant-a"]; got != "llm-route/qwen-fast" {
 		t.Errorf("tenant-a's qwen = %q", got)
 	}
@@ -157,7 +157,7 @@ func TestDirectAllow(t *testing.T) {
 		consumer("tenant-a", bind("qwen", "qwen-fast")),      // has bindings: authConsumers no longer applies
 		consumer("tenant-b", bind("qwen-fast", "qwen-fast")), // bound the fleet's own name
 		consumer("legacy"), // no bindings: as before
-	}, fleets)
+	}, fleets, "")
 	got := plan.DirectAllow("llm-route/qwen-fast", []string{"tenant-a", "legacy", "chart-only"})
 	want := []string{"chart-only", "legacy", "tenant-b"}
 	if !reflect.DeepEqual(got, want) {
@@ -173,19 +173,79 @@ func TestPlanIsDeterministic(t *testing.T) {
 		consumer("tenant-b", bind("qwen", "qwen-slow")),
 		consumer("tenant-a", bind("qwen", "qwen-fast")),
 	}
-	first := PlanBindings(gw, cs, fleets)
+	first := PlanBindings(gw, cs, fleets, "")
 	cs[0], cs[1] = cs[1], cs[0]
-	if second := PlanBindings(gw, cs, fleets); !reflect.DeepEqual(first, second) {
+	if second := PlanBindings(gw, cs, fleets, ""); !reflect.DeepEqual(first, second) {
 		t.Errorf("order changed the plan:\n%+v\n%+v", first, second)
 	}
 }
 
 func TestNameRouteIngress(t *testing.T) {
-	a, b := NameRouteIngress("Qwen/Qwen3.5:latest"), NameRouteIngress("qwen")
+	a, b := NameRouteIngress(gw, "Qwen/Qwen3.5:latest"), NameRouteIngress(gw, "qwen")
 	if a == b || len(a) != len("llm-name-")+16 || strings.ToLower(a) != a || strings.ContainsAny(a, "/:") {
 		t.Errorf("ingress names %q, %q", a, b)
 	}
-	if NameRouteIngress("qwen") != b {
+	if NameRouteIngress(gw, "qwen") != b {
 		t.Error("not stable")
+	}
+	// Two gateways, one bound name: name routes live in the fleets' namespace, so the same
+	// object name would make the two gateways overwrite each other's route on every pass.
+	if NameRouteIngress("gw-tenant-b", "qwen") == b {
+		t.Error("two gateways get the same name route for one bound name")
+	}
+}
+
+// A consumer whose bindings are all refused keeps exactly the access it had through
+// authConsumers: bindings that are not in effect must not change an allow list. Each case is
+// a correct binding broken by someone else's change - the fleet deleted, made public, or its
+// name taken by another fleet - plus a plain typo.
+func TestPlanAllRefusedKeepsAuthConsumers(t *testing.T) {
+	for _, b := range []BindingSpec{
+		bind("qwen", "qwen-fat"),       // FleetNotFound (typo, or the fleet was deleted)
+		bind("qwen", "open"),           // FleetIsPublic
+		bind("qwen-slow", "qwen-fast"), // NameIsAnotherFleet
+	} {
+		plan := PlanBindings(gw, []BindingConsumer{consumer("tenant-a", b)}, fleets, "")
+		if v := plan.Verdicts["llm-route/tenant-a"]; len(v) != 1 || v[0].Accepted {
+			t.Fatalf("%+v: verdicts = %+v, want refused", b, v)
+		}
+		if plan.WithModels["tenant-a"] {
+			t.Errorf("%+v: a refused binding took tenant-a off authConsumers", b)
+		}
+		if got := plan.DirectAllow("llm-route/qwen-fast", []string{"tenant-a"}); !reflect.DeepEqual(got, []string{"tenant-a"}) {
+			t.Errorf("%+v: direct allow = %v, want [tenant-a]", b, got)
+		}
+	}
+	// One binding in effect is enough: then authConsumers no longer applies.
+	plan := PlanBindings(gw, []BindingConsumer{consumer("tenant-a",
+		bind("qwen", "qwen-fat"), bind("qwen", "qwen-slow"))}, fleets, "")
+	if !plan.WithModels["tenant-a"] {
+		t.Error("an accepted binding did not take tenant-a off authConsumers")
+	}
+}
+
+// Without the plugins an alias needs, every alias is refused - in the plan, so the fleet
+// reconciler sees it too and leaves the consumer on authConsumers. A binding of a fleet's
+// own name needs no plugin and stays in effect.
+func TestPlanAliasesBlockedWithoutThePlugin(t *testing.T) {
+	plan := PlanBindings(gw, []BindingConsumer{
+		consumer("tenant-a", bind("qwen", "qwen-fast")),
+		consumer("tenant-b", bind("qwen", "qwen-fast"), bind("qwen-fast", "qwen-fast")),
+	}, fleets, "no model-binding plugin")
+	if v := plan.Verdicts["llm-route/tenant-a"][0]; v.Accepted || v.Reason != BindingPluginMissing ||
+		v.Message != "no model-binding plugin" {
+		t.Errorf("alias verdict = %+v", v)
+	}
+	if len(plan.NameRoutes) != 0 || len(plan.Bound) != 0 {
+		t.Errorf("name routes = %v, bound = %v, want none", plan.NameRoutes, plan.Bound)
+	}
+	if plan.WithModels["tenant-a"] {
+		t.Error("an alias that cannot be served took tenant-a off authConsumers")
+	}
+	if v := plan.Verdicts["llm-route/tenant-b"][1]; !v.Accepted {
+		t.Errorf("own-name verdict = %+v, want accepted", v)
+	}
+	if !plan.WithModels["tenant-b"] {
+		t.Error("tenant-b's own-name binding is in effect, so authConsumers no longer applies")
 	}
 }

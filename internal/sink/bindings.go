@@ -20,7 +20,8 @@ import (
 // fleet reconciler for its two allow lists, the name-route reconciler for everything else -
 // so they can never disagree about which binding is in effect.
 
-// Reasons a binding is refused. Each one means: not routed anywhere, ever.
+// Reasons a binding is refused. Each one means: not routed anywhere - and, if all of a
+// consumer's bindings are refused, no change to where it could call before it had any.
 const (
 	BindingFleetNotFound      = "FleetNotFound"
 	BindingFleetOtherGateway  = "FleetOnAnotherGateway"
@@ -28,6 +29,10 @@ const (
 	BindingNameIsAnotherFleet = "NameIsAnotherFleet"
 	BindingConsumerConflict   = "ConsumerNameConflict"
 	BindingNotProgrammed      = "ConsumerNotProgrammed"
+	// BindingPluginMissing: the gateway lacks the plugins an alias needs (key-auth to guard
+	// its name route, model-binding to leave it). A binding of a fleet's own name needs
+	// neither and is unaffected.
+	BindingPluginMissing = "BindingPluginMissing"
 )
 
 // BindingConsumer is one APIConsumer of the gateway.
@@ -88,14 +93,21 @@ type BindingPlan struct {
 	// Bound: fleet ref -> consumers (sorted) with an accepted binding under another name.
 	// They are the allow list of the fleet's bound route.
 	Bound map[string][]string
-	// WithModels: consumers that have bindings. authConsumers no longer applies to them.
+	// WithModels: consumers with at least one binding in effect. authConsumers no longer
+	// applies to them. A consumer whose bindings are all refused is not here: bindings that
+	// are not in effect must not change an allow list, so it keeps exactly the access it had
+	// through authConsumers - the same rule as for an object that is not programmed.
 	WithModels map[string]bool
 }
 
 // PlanBindings resolves the bindings of every consumer on gatewayNS. consumers may include
 // consumers of other gateways; they are skipped by the caller, not here: pass only the
-// gateway's own. fleets should be every fleet the consumers could name.
-func PlanBindings(gatewayNS string, consumers []BindingConsumer, fleets []BindingFleet) BindingPlan {
+// gateway's own. fleets should be every fleet the consumers could name. aliasesBlocked is
+// empty when the gateway can serve a name other than a fleet's own; otherwise it says why
+// not, and every such binding is refused with BindingPluginMissing. It is decided here, not
+// by the name-route reconciler alone, so that the fleet reconciler sees the same refusal and
+// does not take the consumer off its authConsumers routes for a binding that cannot work.
+func PlanBindings(gatewayNS string, consumers []BindingConsumer, fleets []BindingFleet, aliasesBlocked string) BindingPlan {
 	plan := BindingPlan{
 		Verdicts:    map[string][]BindingVerdict{},
 		NameRoutes:  map[string]map[string]string{},
@@ -148,7 +160,6 @@ func PlanBindings(gatewayNS string, consumers []BindingConsumer, fleets []Bindin
 			continue
 		}
 		claimed[c.Consumer] = c.Key
-		plan.WithModels[c.Consumer] = true
 
 		verdicts := make([]BindingVerdict, 0, len(c.Models))
 		for _, m := range c.Models {
@@ -175,7 +186,13 @@ func PlanBindings(gatewayNS string, consumers []BindingConsumer, fleets []Bindin
 						"fleet for every caller", m.Name, owner)))
 				continue
 			}
+			if m.Name != f.ModelName && aliasesBlocked != "" {
+				verdicts = append(verdicts, refuse(m, BindingPluginMissing, aliasesBlocked))
+				continue
+			}
 			verdicts = append(verdicts, BindingVerdict{Name: m.Name, Fleet: m.Fleet, Accepted: true})
+			// Only an accepted binding takes the consumer off authConsumers.
+			plan.WithModels[c.Consumer] = true
 			if m.Name == f.ModelName {
 				add(byModel, ref, c.Consumer)
 				continue
@@ -194,8 +211,8 @@ func PlanBindings(gatewayNS string, consumers []BindingConsumer, fleets []Bindin
 }
 
 // DirectAllow is the allow list of a fleet's direct route: its authConsumers, minus the
-// consumers that have bindings (authConsumers no longer applies to them), plus the consumers
-// that bound the fleet's own modelName to it. Sorted.
+// consumers with a binding in effect (authConsumers no longer applies to them), plus the
+// consumers that bound the fleet's own modelName to it. Sorted.
 func (p BindingPlan) DirectAllow(fleetRef string, authConsumers []string) []string {
 	set := map[string]bool{}
 	for _, c := range authConsumers {
@@ -214,11 +231,36 @@ func (p BindingPlan) DirectAllow(fleetRef string, authConsumers []string) []stri
 	return out
 }
 
-// NameRouteIngress is the Ingress name of a bound name's route. Model names may hold
-// characters an object name cannot ('/', ':', upper case), so the name is hashed; the Ingress
-// carries the name itself in an annotation.
-func NameRouteIngress(name string) string {
-	sum := sha256.Sum256([]byte(name))
+// BoundTo: every consumer with a binding in effect to the fleet, under its own modelName or
+// another name. Sorted; nil when there are none.
+func (p BindingPlan) BoundTo(fleetRef string) []string {
+	set := map[string]bool{}
+	for _, c := range p.ByModelName[fleetRef] {
+		set[c] = true
+	}
+	for _, c := range p.Bound[fleetRef] {
+		set[c] = true
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for c := range set {
+		out = append(out, c)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// NameRouteIngress is the Ingress name of a bound name's route on one gateway. Model names may
+// hold characters an object name cannot ('/', ':', upper case), so the name is hashed; the
+// Ingress carries the name itself in an annotation. The gateway namespace is part of the hash:
+// name routes live in their fleets' namespace, not the gateway's, so two gateways whose fleets
+// share a namespace and both carry one bound name would otherwise want the same object - and
+// overwrite each other's labels and ingress class on every pass, neither able to see the
+// other's claim.
+func NameRouteIngress(gatewayNS, name string) string {
+	sum := sha256.Sum256([]byte(gatewayNS + "\x00" + name))
 	return "llm-name-" + hex.EncodeToString(sum[:])[:16]
 }
 

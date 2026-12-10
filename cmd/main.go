@@ -170,9 +170,9 @@ func runController(leaderElect bool) error {
 				return err
 			}
 		}
-		// Name routes of per-consumer bindings (APIConsumer.spec.models): they join both
-		// kinds, so both CRDs have to be served.
-		if served["ModelFleet"] {
+		// Name routes of per-consumer bindings (APIConsumer.spec.models) need both kinds:
+		// see nameRoutesWanted.
+		if nameRoutesWanted(served) {
 			if err := (&controller.ModelNameReconciler{
 				Client: mgr.GetClient(),
 				Scheme: mgr.GetScheme(),
@@ -180,7 +180,6 @@ func runController(leaderElect bool) error {
 				return err
 			}
 		}
-		// ...and nothing else to add.
 	} else {
 		// Skipped - and this one does NOT self-correct, which is why it gets a watchdog.
 		//
@@ -258,6 +257,16 @@ func servedKinds(cs kubernetes.Interface) (map[string]bool, error) {
 // served the manager exits when CacheSyncTimeout runs out. The pod then crash-loops and takes
 // ModelRoute with it on a cluster that only ever wanted ModelRoute.
 func keyAuthWatchWanted(higressServed bool) bool { return higressServed }
+
+// nameRoutesWanted: may the name-route reconciler be registered? It watches both APIConsumer
+// and ModelFleet, and a watch on a kind that is not served blocks the cache sync, so the
+// manager exits and the pod crash-loops - taking ModelRoute with it. A cluster can serve
+// ModelFleet without APIConsumer (CRDs applied from an older chart), which is the case this
+// exists for. Its own function, and its own test, so that the condition cannot be lost by
+// moving the call out of the block that happens to check the other kind.
+func nameRoutesWanted(served map[string]bool) bool {
+	return served["ModelFleet"] && served["APIConsumer"]
+}
 
 // kindServed: is one kind of some OTHER group served? Same question as servedKinds, asked of
 // a group this project does not own, so a missing group is an answer rather than an error.

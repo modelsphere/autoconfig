@@ -245,6 +245,16 @@ type GatewaySpec struct {
 	// Names are checked against what key-auth actually defines before the route is published:
 	// a name with a typo is accepted by both the API server and the plugin, and then denies
 	// every caller with 403 while this CR reports a healthy sync.
+	//
+	// Deprecated: superseded by APIConsumer.spec.models. A consumer with a binding in effect
+	// ignores this list, and any consumer whose APIConsumer can be written in this fleet's
+	// namespace can bind this fleet without appearing here - so this list grants access, it
+	// does not restrict it. The authorization boundary is write access to APIConsumer in the
+	// fleet's namespace. It stays for what bindings cannot express yet: ["*"] (a binding to a
+	// public fleet is refused, so this is the only way to ask for a public route), and grants
+	// across namespaces (key-auth consumers are gateway-wide, so this list can name a
+	// consumer whose APIConsumer lives elsewhere; a binding resolves its fleet in the
+	// consumer's own namespace and cannot).
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:XValidation:rule="!self.exists(c, c == '*') || size(self) == 1",message="authConsumers: \"*\" means \"no authentication on this route\" and cannot be combined with consumer names"
@@ -449,6 +459,14 @@ type ModelFleetStatus struct {
 	// column cannot count a list itself).
 	// +optional
 	MemberCount int32 `json:"memberCount,omitempty"`
+	// BoundConsumers: the consumers that reach this fleet through an APIConsumer.spec.models
+	// binding in effect, under its own modelName or another name. Sorted. A binding grants
+	// access without appearing in spec.gateway.authConsumers, so this is where the fleet's
+	// owner sees who holds one. Before deleting or replacing this fleet, move these
+	// consumers' bindings to the new one first.
+	// +optional
+	// +listType=set
+	BoundConsumers []string `json:"boundConsumers,omitempty"`
 	// AppliedGatewayNamespace: the gateway namespace this fleet's rules were last written to,
 	// for the same reason appliedExtraPlugins exists. Rules are written into WasmPlugins in
 	// spec.gateway.namespace, and the reconciler only ever sees the namespace that is there

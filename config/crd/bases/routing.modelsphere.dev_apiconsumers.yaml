@@ -127,16 +127,24 @@ spec:
 
                   Empty or absent: this consumer calls each fleet by its own modelName, on every fleet
                   whose gateway.authConsumers lists it - exactly as before this field existed. With one
-                  or more bindings, the consumer may call EXACTLY its bound names, and authConsumers no
-                  longer applies to it: a fleet's own modelName is callable only if it is bound.
-                  (Removing the last binding therefore returns the consumer to its authConsumers grants;
-                  an empty list cannot mean "nothing", because a list written empty by a client comes
-                  back absent.)
+                  or more bindings in effect, the consumer may call EXACTLY its bound names, and
+                  authConsumers no longer applies to it: a fleet's own modelName is callable only if it
+                  is bound. (Removing the last binding therefore returns the consumer to its
+                  authConsumers grants; an empty list cannot mean "nothing", because a list written
+                  empty by a client comes back absent.)
 
                   A binding is refused, and reported in status.models, when its fleet does not exist in
                   this namespace, is on another gateway, or is public (authConsumers ["*"]: a public
-                  route carries no trusted caller to bind on); or when its name is another fleet's
-                  modelName - a fleet's own name means that fleet, for everyone.
+                  route carries no trusted caller to bind on); when its name is another fleet's
+                  modelName - a fleet's own name means that fleet, for everyone; or when the name is an
+                  alias and the gateway lacks the model-binding plugin. If every binding is refused, the
+                  consumer keeps its authConsumers grants, as if it had none: bindings that are not in
+                  effect never change an allow list, so someone else deleting a fleet, making it public
+                  or taking its name cannot cut this consumer off its other fleets.
+
+                  A binding grants access on its own: it needs no entry in the fleet's authConsumers.
+                  Write access to APIConsumer in a namespace is therefore an authorization boundary for
+                  every non-public fleet in that namespace. Bindings never cross namespaces.
                 items:
                   description: |-
                     ModelBinding: a model name as this consumer sends it in body.model, and the fleet that

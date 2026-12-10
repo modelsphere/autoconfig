@@ -173,9 +173,11 @@ type fleetRender struct {
 	// directAllow / boundAllow: key-auth's allow lists for the two routes, after bindings.
 	directAllow []string
 	boundAllow  []string
-	members     []sink.FleetMemberView
-	effective   map[string]int32
-	upstreamKey string
+	// boundConsumers: every consumer with a binding in effect to this fleet, for status.
+	boundConsumers []string
+	members        []sink.FleetMemberView
+	effective      map[string]int32
+	upstreamKey    string
 	// upstreamKeyDefaulted: the credential came from the default Secret, not from a named one.
 	upstreamKeyDefaulted bool
 	// defaultMember: the member the plugin falls back to, with the default expanded.
@@ -576,6 +578,7 @@ func (r *ModelFleetReconciler) resolve(ctx context.Context, fleet *routingv1.Mod
 	}
 	rend.directAllow = plan.DirectAllow(fleetRef(fleet), fleet.Spec.Gateway.AuthConsumers)
 	rend.boundAllow = append([]string{}, plan.Bound[fleetRef(fleet)]...)
+	rend.boundConsumers = plan.BoundTo(fleetRef(fleet))
 
 	policy := map[string]routingv1.PolicyMember{}
 	if p := fleet.Spec.TrafficPolicy; p != nil {
@@ -1464,6 +1467,7 @@ func (r *ModelFleetReconciler) setFleetStatus(ctx context.Context, nn types.Name
 			st.Members = memberStatuses(&fleet, rend)
 			st.MemberCount = int32(len(st.Members))
 			st.AppliedExtraPlugins = rend.appliedExtras
+			st.BoundConsumers = rend.boundConsumers
 			if syncStatus == metav1.ConditionTrue {
 				// Only on success: claiming a namespace whose rules were not written would
 				// make the next round withdraw from the namespace it is trying to write to.

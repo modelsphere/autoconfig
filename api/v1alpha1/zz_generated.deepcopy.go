@@ -400,6 +400,11 @@ func (in *ModelFleetStatus) DeepCopyInto(out *ModelFleetStatus) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.BoundConsumers != nil {
+		in, out := &in.BoundConsumers, &out.BoundConsumers
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.LastSyncTime != nil {
 		in, out := &in.LastSyncTime, &out.LastSyncTime
 		*out = (*in).DeepCopy()

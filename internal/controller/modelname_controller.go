@@ -59,9 +59,9 @@ const (
 	unresolvedService = "llm-name-unresolved"
 
 	condModelsResolved = "ModelsResolved"
-	// bindingPluginMissing: the gateway has no model-binding (or no key-auth) plugin, so an
-	// alias binding cannot be served. Bindings of a fleet's own name still are.
-	bindingPluginMissing = "BindingPluginMissing"
+	// nameRouteNotPublished: the binding is valid, but its name route could not be published
+	// this round (see the message). Not in effect, so not reported as accepted.
+	nameRouteNotPublished = "NameRouteNotPublished"
 
 	nameRouteResync = 30 * time.Second
 )
@@ -83,20 +83,14 @@ func (r *ModelNameReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	log := logf.FromContext(ctx)
 	gwNS := req.Namespace
 
+	// An alias needs both plugins: key-auth to guard the name route, model-binding to leave
+	// it. Without either, the plan refuses every alias (BindingPluginMissing), so there is
+	// no name route to publish - and each binding says why.
 	plan, err := bindingPlan(ctx, r.Client, gwNS)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	// An alias needs both plugins: key-auth to guard the name route, model-binding to leave
-	// it. Without either the names are not published - and each binding says why.
-	pluginsReady, why, err := r.pluginsReady(ctx, gwNS)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	desired := map[string]map[string]string{}
-	if pluginsReady {
-		desired = plan.NameRoutes
-	}
+	desired := plan.NameRoutes
 	class, err := r.gatewayClass(ctx, gwNS)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -114,12 +108,18 @@ func (r *ModelNameReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 	sort.Strings(names)
 	serviceOK := map[string]error{}
-	published := map[string]map[string]string{}
+	// notPublished: names with a valid binding whose route could not be published this
+	// round, and why. Their bindings are not in effect, and the status says so.
+	notPublished := map[string]string{}
+	skip := func(name, why string) {
+		notPublished[name] = why
+		errs = append(errs, fmt.Sprintf("%q: %s", name, why))
+	}
 	for _, name := range names {
 		ns := nameRouteNamespace(desired[name])
 		if ns == gwNS {
-			errs = append(errs, fmt.Sprintf("%q: its fleets are in the gateway's own namespace %q, "+
-				"where Higress names routes without a namespace; a name route cannot be matched there", name, gwNS))
+			skip(name, fmt.Sprintf("its fleets are in the gateway's own namespace %q, where Higress "+
+				"names routes without a namespace; a name route cannot be matched there", gwNS))
 			continue
 		}
 		if _, done := serviceOK[ns]; !done {
@@ -127,11 +127,10 @@ func (r *ModelNameReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 		if err := serviceOK[ns]; err != nil {
 			// No dead end to point at: publish nothing rather than something worse.
-			errs = append(errs, fmt.Sprintf("%q: service %s/%s: %v", name, ns, unresolvedService, err))
+			skip(name, fmt.Sprintf("service %s/%s: %v", ns, unresolvedService, err))
 			continue
 		}
 		routeNS[name] = ns
-		published[name] = desired[name]
 	}
 	// Publish: rules first, then the route.
 	for _, name := range names {
@@ -143,14 +142,13 @@ func (r *ModelNameReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			errs = append(errs, fmt.Sprintf("%q: %v", name, err))
 		}
 	}
-	desired = published
 	// Withdraw: the route first, its rules once it is gone.
 	pending, err := r.withdrawStale(ctx, gwNS, routeNS)
 	if err != nil {
 		errs = append(errs, err.Error())
 	}
 
-	r.writeStatuses(ctx, gwNS, plan, pluginsReady, why, errs)
+	r.writeStatuses(ctx, gwNS, plan, notPublished, errs)
 	if len(errs) > 0 {
 		log.Info("name routes not fully synced", "gateway", gwNS, "errors", strings.Join(errs, "; "))
 	}
@@ -158,22 +156,6 @@ func (r *ModelNameReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	return ctrl.Result{RequeueAfter: nameRouteResync}, nil
-}
-
-// pluginsReady: are key-auth and model-binding both installed in the gateway namespace?
-func (r *ModelNameReconciler) pluginsReady(ctx context.Context, gwNS string) (bool, string, error) {
-	for _, name := range []string{"key-auth", bindingPlugin} {
-		obj := &unstructured.Unstructured{}
-		obj.SetGroupVersionKind(wasmPluginGVK)
-		if err := r.Get(ctx, types.NamespacedName{Namespace: gwNS, Name: name}, obj); err != nil {
-			if isAbsent(err) {
-				return false, fmt.Sprintf("the %s plugin is not installed in %q; a name other than "+
-					"the fleet's own cannot be served without it", name, gwNS), nil
-			}
-			return false, "", err
-		}
-	}
-	return true, "", nil
 }
 
 // gatewayClass: the ingress class the gateway's fleets use. Name routes go to the same
@@ -214,7 +196,7 @@ func (r *ModelNameReconciler) ensureUnresolvedService(ctx context.Context, ns st
 	return err
 }
 
-func nameRouteRef(ns, name string) string { return ns + "/" + sink.NameRouteIngress(name) }
+func nameRouteRef(gwNS, ns, name string) string { return ns + "/" + sink.NameRouteIngress(gwNS, name) }
 
 // isNameRouteRef: a match-rule Ingress ref naming one of our name routes, in any namespace.
 func isNameRouteRef(ref string) bool {
@@ -239,7 +221,7 @@ func nameRouteNamespace(bindings map[string]string) string {
 
 // publish writes one name route: its key-auth and model-binding rules, then its Ingress.
 func (r *ModelNameReconciler) publish(ctx context.Context, gwNS, ns, class, name string, bindings map[string]string) error {
-	ref := nameRouteRef(ns, name)
+	ref := nameRouteRef(gwNS, ns, name)
 	consumers := make([]string, 0, len(bindings))
 	table := map[string]any{}
 	for c, fleet := range bindings {
@@ -256,7 +238,7 @@ func (r *ModelNameReconciler) publish(ctx context.Context, gwNS, ns, class, name
 	if err := upsertRouteRule(ctx, r.Client, gwNS, bindingPlugin, ref, map[string]any{"bindings": table}); err != nil {
 		return fmt.Errorf("%s: %w", bindingPlugin, err)
 	}
-	ing := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: sink.NameRouteIngress(name), Namespace: ns}}
+	ing := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: sink.NameRouteIngress(gwNS, name), Namespace: ns}}
 	pathType := networkingv1.PathTypePrefix
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, ing, func() error {
 		if ing.Annotations == nil {
@@ -294,7 +276,7 @@ func (r *ModelNameReconciler) publish(ctx context.Context, gwNS, ns, class, name
 func (r *ModelNameReconciler) withdrawStale(ctx context.Context, gwNS string, routeNS map[string]string) (bool, error) {
 	want := map[string]bool{}
 	for name, ns := range routeNS {
-		want[nameRouteRef(ns, name)] = true
+		want[nameRouteRef(gwNS, ns, name)] = true
 	}
 	var ings networkingv1.IngressList
 	if err := r.List(ctx, &ings, client.MatchingLabels{nameRouteLabel: "true", nameRouteGateway: gwNS}); err != nil {
@@ -416,7 +398,7 @@ func upsertRouteRule(ctx context.Context, c client.Client, ns, plugin, ref strin
 
 // writeStatuses records, on every consumer of the gateway, which of its bindings is in effect.
 func (r *ModelNameReconciler) writeStatuses(ctx context.Context, gwNS string, plan sink.BindingPlan,
-	pluginsReady bool, why string, errs []string) {
+	notPublished map[string]string, errs []string) {
 	log := logf.FromContext(ctx)
 	var consumers routingv1.APIConsumerList
 	if err := r.List(ctx, &consumers); err != nil {
@@ -434,9 +416,10 @@ func (r *ModelNameReconciler) writeStatuses(ctx context.Context, gwNS string, pl
 		for _, v := range verdicts {
 			st := routingv1.ModelBindingStatus{Name: v.Name, Fleet: v.Fleet, Accepted: v.Accepted,
 				Reason: v.Reason, Message: v.Message}
-			// An accepted alias needs its name route; without the plugins there is none.
-			if v.Accepted && plan.NameRoutes[v.Name] != nil && !pluginsReady {
-				st.Accepted, st.Reason, st.Message = false, bindingPluginMissing, why
+			// accepted means "in effect on the gateway": an alias whose name route could not
+			// be published this round is not, however valid the binding.
+			if why, skipped := notPublished[v.Name]; v.Accepted && skipped {
+				st.Accepted, st.Reason, st.Message = false, nameRouteNotPublished, why
 			}
 			if !st.Accepted {
 				refused = append(refused, v.Name+": "+st.Reason)

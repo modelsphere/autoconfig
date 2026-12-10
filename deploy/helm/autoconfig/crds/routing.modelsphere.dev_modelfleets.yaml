@@ -115,6 +115,16 @@ spec:
                       Names are checked against what key-auth actually defines before the route is published:
                       a name with a typo is accepted by both the API server and the plugin, and then denies
                       every caller with 403 while this CR reports a healthy sync.
+
+                      Deprecated: superseded by APIConsumer.spec.models. A consumer with a binding in effect
+                      ignores this list, and any consumer whose APIConsumer can be written in this fleet's
+                      namespace can bind this fleet without appearing here - so this list grants access, it
+                      does not restrict it. The authorization boundary is write access to APIConsumer in the
+                      fleet's namespace. It stays for what bindings cannot express yet: ["*"] (a binding to a
+                      public fleet is refused, so this is the only way to ask for a public route), and grants
+                      across namespaces (key-auth consumers are gateway-wide, so this list can name a
+                      consumer whose APIConsumer lives elsewhere; a binding resolves its fleet in the
+                      consumer's own namespace and cannot).
                     items:
                       type: string
                     maxItems: 64
@@ -469,6 +479,17 @@ spec:
                   now: change the field and the rules in the old namespace would stay bound to this
                   fleet's Ingress reference forever, with nothing in the CR pointing at them.
                 type: string
+              boundConsumers:
+                description: |-
+                  BoundConsumers: the consumers that reach this fleet through an APIConsumer.spec.models
+                  binding in effect, under its own modelName or another name. Sorted. A binding grants
+                  access without appearing in spec.gateway.authConsumers, so this is where the fleet's
+                  owner sees who holds one. Before deleting or replacing this fleet, move these
+                  consumers' bindings to the new one first.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
               conditions:
                 description: |-
                   Conditions: Ready (serving), GatewaySynced (objects written), PolicyApplied (the policy

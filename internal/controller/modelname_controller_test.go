@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -65,7 +66,7 @@ func ruleFor(t *testing.T, c client.Client, plugin, ref string) (map[string]any,
 func nameIngress(t *testing.T, c client.Client, name string) (*networkingv1.Ingress, bool) {
 	t.Helper()
 	var ing networkingv1.Ingress
-	err := c.Get(context.Background(), types.NamespacedName{Namespace: routeNS, Name: sink.NameRouteIngress(name)}, &ing)
+	err := c.Get(context.Background(), types.NamespacedName{Namespace: routeNS, Name: sink.NameRouteIngress(gwNS, name)}, &ing)
 	return &ing, err == nil
 }
 
@@ -90,7 +91,7 @@ func twoTenants() []client.Object {
 func TestNameRouteIsPublished(t *testing.T) {
 	r, c := newNameReconciler(t, twoTenants()...)
 	reconcileNames(t, r)
-	ref := nameRouteRef(routeNS, "qwen")
+	ref := nameRouteRef(gwNS, routeNS, "qwen")
 
 	allow, ok := ruleFor(t, c, "key-auth", ref)
 	if !ok {
@@ -188,7 +189,7 @@ func TestNoBindingPluginPublishesNoNameRoute(t *testing.T) {
 	if _, ok := nameIngress(t, c, "qwen"); ok {
 		t.Fatal("name route published without model-binding")
 	}
-	if _, ok := ruleFor(t, c, "key-auth", nameRouteRef(routeNS, "qwen")); ok {
+	if _, ok := ruleFor(t, c, "key-auth", nameRouteRef(gwNS, routeNS, "qwen")); ok {
 		t.Fatal("key-auth rule for an unpublished name route")
 	}
 	st := consumerStatus(t, c, "tenant-a")
@@ -196,7 +197,7 @@ func TestNoBindingPluginPublishesNoNameRoute(t *testing.T) {
 	for _, m := range st.Models {
 		byName[m.Name] = m
 	}
-	if m := byName["qwen"]; m.Accepted || m.Reason != bindingPluginMissing {
+	if m := byName["qwen"]; m.Accepted || m.Reason != sink.BindingPluginMissing {
 		t.Errorf("alias status = %+v", m)
 	}
 	if m := byName["qwen-fast"]; !m.Accepted {
@@ -232,7 +233,7 @@ func TestStaleNameRouteGoesRouteFirst(t *testing.T) {
 	objs := twoTenants()
 	r, c := newNameReconciler(t, objs...)
 	reconcileNames(t, r)
-	ref := nameRouteRef(routeNS, "qwen")
+	ref := nameRouteRef(gwNS, routeNS, "qwen")
 
 	for _, who := range []string{"tenant-a", "tenant-b"} {
 		var a routingv1.APIConsumer
@@ -304,9 +305,42 @@ func TestNameRouteIsNeverInTheGatewayNamespace(t *testing.T) {
 		t.Fatalf("name route missing from %s, or not labelled with its gateway: %+v", routeNS, ing.Labels)
 	}
 	for _, p := range []string{"key-auth", bindingPlugin} {
-		if _, ok := ruleFor(t, c, p, routeNS+"/"+sink.NameRouteIngress("qwen")); !ok {
+		if _, ok := ruleFor(t, c, p, routeNS+"/"+sink.NameRouteIngress(gwNS, "qwen")); !ok {
 			t.Errorf("%s rule does not name the route where it lives", p)
 		}
+	}
+}
+
+// "accepted" means in effect on the gateway. A valid alias whose name route could not be
+// published - here its fleet sits in the gateway's own namespace, where a name route cannot
+// be matched - is not in effect, and its status must not say it is.
+func TestUnpublishedNameRouteIsNotReportedAccepted(t *testing.T) {
+	f := namedFleet("qwen-fast")
+	f.Namespace = gwNS
+	tenant := apiConsumer("tenant-a", modelBinding("qwen", "qwen-fast"))
+	tenant.Namespace = gwNS
+	r, c := newNameReconciler(t, f, tenant, wasmPluginIn(gwNS, "key-auth"), wasmPluginIn(gwNS, bindingPlugin))
+	reconcileNames(t, r)
+	var ings networkingv1.IngressList
+	if err := c.List(context.Background(), &ings, client.MatchingLabels{nameRouteLabel: "true"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ings.Items) != 0 {
+		t.Fatalf("a name route was published: %s/%s", ings.Items[0].Namespace, ings.Items[0].Name)
+	}
+	var obj routingv1.APIConsumer
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: gwNS, Name: "tenant-a"}, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if len(obj.Status.Models) != 1 {
+		t.Fatalf("status.models = %+v", obj.Status.Models)
+	}
+	if m := obj.Status.Models[0]; m.Accepted || m.Reason != nameRouteNotPublished ||
+		!strings.Contains(m.Message, "gateway's own namespace") {
+		t.Errorf("binding status = %+v, want not accepted with %s", m, nameRouteNotPublished)
+	}
+	if meta.IsStatusConditionTrue(obj.Status.Conditions, condModelsResolved) {
+		t.Error("ModelsResolved true with a binding not in effect")
 	}
 }
 
@@ -320,7 +354,7 @@ func TestNameRouteFollowsTheProgrammedObject(t *testing.T) {
 		wasmPluginIn(gwNS, "key-auth"), wasmPluginIn(gwNS, bindingPlugin),
 		apiConsumer("tenant-a", modelBinding("qwen", "qwen-fast")), impostor)
 	reconcileNames(t, r)
-	binding, _ := ruleFor(t, c, bindingPlugin, nameRouteRef(routeNS, "qwen"))
+	binding, _ := ruleFor(t, c, bindingPlugin, nameRouteRef(gwNS, routeNS, "qwen"))
 	if got := binding["bindings"]; !reflect.DeepEqual(got, map[string]any{"tenant-a": "llm-route/qwen-fast"}) {
 		t.Errorf("bindings = %v", got)
 	}
