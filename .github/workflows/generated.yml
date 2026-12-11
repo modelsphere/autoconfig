@@ -1,6 +1,6 @@
 name: generated
 
-# The CRDs and the RBAC rules in deploy/ are generated from the Go types by `make manifests`.
+# The CRDs and the RBAC rules in config/ are generated from the Go types by `make manifests`.
 # Nothing else checks that what is committed matches what the types say, and a stale copy is
 # invisible: the Go code compiles, the tests pass, and the drift only surfaces on a cluster —
 # or not at all, when it is a field description that now contradicts the behaviour.
@@ -11,8 +11,6 @@ on:
     paths:
       - 'api/**'
       - 'config/**'
-      - 'deploy/helm/autoconfig/crds/**'
-      - 'deploy/helm/autoconfig/files/**'
       - 'Makefile'
       - '.github/workflows/generated.yml'
 

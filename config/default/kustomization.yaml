@@ -1,4 +1,4 @@
-# kustomize 部署口径:CRD + RBAC + controller,统一 namespace/前缀。生产推荐 Helm(deploy/helm)。
+# kustomize 部署口径:CRD + RBAC + controller,统一 namespace/前缀。生产推荐 Helm(modelsphere/helm-charts 的 charts/autoconfig)。
 namespace: autoconfig-system
 namePrefix: autoconfig-
 resources:
