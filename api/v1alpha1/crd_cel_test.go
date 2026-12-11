@@ -51,7 +51,7 @@ func crdSchema(t *testing.T, file string) *apiext.JSONSchemaProps {
 	scheme := runtime.NewScheme()
 	apiextinstall.Install(scheme)
 
-	b, err := os.ReadFile("../../deploy/helm/autoconfig/crds/" + file)
+	b, err := os.ReadFile("../../config/crd/bases/" + file)
 	if err != nil {
 		t.Fatalf("read CRD: %v (run `make manifests`)", err)
 	}

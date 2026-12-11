@@ -124,7 +124,7 @@ func runController(leaderElect bool) error {
 		}
 	} else {
 		log.Print("ModelFleet CRD not installed: skipping that reconciler " +
-			"(apply deploy/helm/autoconfig/crds/ and restart to enable it)")
+			"(apply the chart's crds/ and restart to enable it)")
 	}
 	// APIConsumer: who may call the gateway, and with which keys. Gated on its own CRD for
 	// the same reason - a cluster that only uses ModelRoute must not lose openresty peers
@@ -212,7 +212,7 @@ func runController(leaderElect bool) error {
 			return err
 		}
 		log.Print("APIConsumer CRD not installed: skipping that reconciler " +
-			"(apply deploy/helm/autoconfig/crds/ and restart to enable it)")
+			"(apply the chart's crds/ and restart to enable it)")
 	}
 	// controller-runtime 自带的 ping 检查:进程存活即通过。
 	// 注意它【不能】发现 reconcile 卡死 —— 要那个得看 metrics 的 workqueue_depth。

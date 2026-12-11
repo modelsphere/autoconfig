@@ -15,29 +15,23 @@ KUSTOMIZE_VERSION      ?= v5.4.3
 CONTROLLER_GEN = go run sigs.k8s.io/controller-tools/cmd/controller-gen@$(CONTROLLER_GEN_VERSION)
 KUSTOMIZE      = go run sigs.k8s.io/kustomize/kustomize/v5@$(KUSTOMIZE_VERSION)
 
-HELM_CRD_DIR = deploy/helm/autoconfig/crds
-HELM_RULES = deploy/helm/autoconfig/files/controller-rules.yaml
-
 .PHONY: all
 all: build
 
 ##@ 代码生成(改了 api/ 类型或 controller 的 +kubebuilder marker 后跑,再提交生成物)
 
 .PHONY: manifests
-manifests: ## 生成 CRD + RBAC(从 marker),并同步 CRD + RBAC rules 到 Helm chart(单一来源)。
+manifests: ## Generate the CRDs and RBAC from the markers into config/ (the single source).
 	@# crd 只扫 ./api/v1alpha1 —— 【不能用 ./api/...】:api/inference/v1alpha1 是别人的 CRD
 	@# (LLMSLORequirement)的只读类型,我们不拥有它、不该发布它的 CRD;扫进来会产出一份
 	@# group/kind 全空的 config/crd/bases/_.yaml 垃圾文件。
 	$(CONTROLLER_GEN) crd paths=./api/v1alpha1 output:crd:artifacts:config=config/crd/bases
 	$(CONTROLLER_GEN) rbac:roleName=manager-role paths=./... output:rbac:artifacts:config=config/rbac
-	@# Every generated CRD goes to the chart. Note helm does NOT upgrade crds/ on
-	@# `helm upgrade`: a field added here needs `kubectl apply --server-side` on the
-	@# cluster as a separate release step.
-	cp config/crd/bases/routing.modelsphere.dev_*.yaml $(HELM_CRD_DIR)/
-	@# RBAC 单一来源:kubebuilder marker → config/rbac/role.yaml → 抽出 rules 块同步进 helm chart
-	@# (helm ClusterRole 模板 .Files.Get 这个文件,名字/labels 仍由模板套)。改权限只改 marker。
-	mkdir -p $(dir $(HELM_RULES))
-	awk '/^rules:/{p=1;next} p' config/rbac/role.yaml > $(HELM_RULES)
+	@# The Helm chart lives in modelsphere/helm-charts (charts/autoconfig). A release copies
+	@# config/crd/bases/routing.modelsphere.dev_*.yaml into its crds/ and the rules block of
+	@# config/rbac/role.yaml into its files/controller-rules.yaml (see README, Release).
+	@# helm does NOT upgrade crds/ on `helm upgrade`: a field added here needs
+	@# `kubectl apply --server-side` on the cluster as a separate release step.
 
 .PHONY: generate
 generate: ## 生成 deepcopy(zz_generated.deepcopy.go)。
@@ -65,7 +59,7 @@ docker-build: ## 构建 controller + reload 两个镜像。
 	docker build $(BUILD_ARGS) -t $(IMG) .
 	docker build $(BUILD_ARGS) -f Dockerfile.reload -t $(RELOAD_IMG) .
 
-##@ 部署(kustomize 路径;生产推荐 Helm,见 deploy/helm)
+##@ 部署(kustomize 路径;生产推荐 Helm: modelsphere/helm-charts 的 charts/autoconfig)
 
 .PHONY: install
 install: manifests ## 只装 CRD。

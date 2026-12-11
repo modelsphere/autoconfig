@@ -29,8 +29,9 @@ kubectl get mr -A      # NAME  BACKENDS  CART  READY  AGE
 ## 快速上手
 
 ```bash
-# 1. 部署 controller(chart 含 CRD + RBAC + Deployment)
-helm upgrade --install autoconfig deploy/helm/autoconfig -n llm-route --create-namespace
+# 1. 部署 controller(chart 含 CRD + RBAC + Deployment;chart 在 modelsphere/helm-charts)
+helm repo add modelsphere https://modelsphere.github.io/helm-charts
+helm upgrade --install autoconfig modelsphere/autoconfig -n llm-route --create-namespace
 
 # 2. 声明一条路由
 kubectl apply -f config/samples/modelroute-glm.yaml
@@ -754,8 +755,15 @@ make test                  # 生成 + fmt + vet + go test
 
 工具用 `go run ...@version`(见 Makefile),不装二进制、不入库。
 
-**部署两条路都可**:生产用 **Helm**(`deploy/helm/autoconfig`);kustomize 用 `make deploy`
-(`config/default`)。两者的 CRD/RBAC 同源(都来自 `config/` 的生成物)。
+**部署两条路都可**:生产用 **Helm**(modelsphere/helm-charts 的 `charts/autoconfig`);kustomize 用
+`make deploy`(`config/default`)。两者的 CRD/RBAC 同源(都来自 `config/` 的生成物)。
+
+**Release.** The chart is maintained in modelsphere/helm-charts only. After tagging a release
+here, open a PR there that copies `config/crd/bases/routing.modelsphere.dev_*.yaml` into
+`charts/autoconfig/crds/`, puts the `rules:` block of `config/rbac/role.yaml` into
+`charts/autoconfig/files/controller-rules.yaml`
+(`awk '/^rules:/{p=1;next} p' config/rbac/role.yaml`), and bumps the chart's
+`version`/`appVersion` to the tag.
 
 ## 注意(踩坑)
 

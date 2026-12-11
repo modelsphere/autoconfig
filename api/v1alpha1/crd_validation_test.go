@@ -31,7 +31,7 @@ func TestGeneratedCRDsAreAcceptedByTheAPIServer(t *testing.T) {
 	scheme := runtime.NewScheme()
 	apiextinstall.Install(scheme)
 
-	paths, err := filepath.Glob("../../deploy/helm/autoconfig/crds/*.yaml")
+	paths, err := filepath.Glob("../../config/crd/bases/routing.modelsphere.dev_*.yaml")
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("no CRDs found to validate (glob err %v): run `make manifests`", err)
 	}
@@ -101,7 +101,7 @@ func TestStatusEnumsCoverEveryConstant(t *testing.T) {
 // indices as decimal strings).
 func enumAt(t *testing.T, file string, path []string) []string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "helm", "autoconfig", "crds", file))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "config", "crd", "bases", file))
 	if err != nil {
 		t.Fatal(err)
 	}
