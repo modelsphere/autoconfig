@@ -269,40 +269,88 @@ func TestFailingTargetDoesNotStarveLaterTargets(t *testing.T) {
 	}
 }
 
-// ---- 第4项:-race 下 deferred restore 后泄漏 goroutine 不再写测试临时目录 ----
+// ---- 第4项:收尾静默——runK8sWatchOnce 返回后不再有任何回调触碰注入点 ----
 //
-// 注入 writeKeyFn 失败触发重试循环;restore 恢复真实现后,重试循环必须停止
-// (stop channel 关闭),不得在测试清理期间继续写目录。
-func TestRetryLoopStopsAfterRestore(t *testing.T) {
+// 注入 signalFn 并让它阻塞:防抖定时器触发后回调持有 informerWg 计数不返回。
+// 此时 close(stop),runK8sWatchOnce 必须先等在途回调退净(informerWg.Wait)才返回;
+// 返回后注入点不得再被触碰,否则 -race 下与测试收尾对全局注入的恢复竞争。
+// 生产代码无重试循环;本用例直接覆盖收尾路径(close(informerStop)→stopPendingTimer→
+// informerWg.Wait)的两条退出路径之一(<-stop),HasSynced 失败路径由
+// TestFailingTargetDoesNotStarveLaterTargets 覆盖。
+func TestShutdownQuiescenceAfterStop(t *testing.T) {
 	dir := t.TempDir()
-	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "routes"},
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "routes", Namespace: "prod"},
 		Data: map[string]string{"a.conf": "v1"}}
+	client := k8sfake.NewSimpleClientset(cm)
+
+	origClient, origSignal, origDebounce := newK8sClient, signalFn, debounceWindow
+	defer func() { newK8sClient, signalFn, debounceWindow = origClient, origSignal, origDebounce }()
+	newK8sClient = func(string) (kubernetes.Interface, error) { return client, nil }
 
 	var calls int32
-	origWrite := writeKeyFn
-	defer func() { writeKeyFn = origWrite }()
-	writeKeyFn = func(d, name string, data []byte) error {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	signalFn = func(procMatch, sockDir, confDir string) {
 		atomic.AddInt32(&calls, 1)
-		return fmt.Errorf("injected: always fail")
+		entered <- struct{}{}
+		<-release // 阻塞:模拟在途回调,持有 informerWg 计数
+	}
+	debounceWindow = 50 * time.Millisecond
+
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- runK8sWatchOnce("prod", []K8sTarget{{Name: "routes", Dir: dir}}, "cache-aware-router", "", "", stop)
+	}()
+
+	// 等首轮 sync 落盘
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "a.conf")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("initial sync did not write a.conf in time")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
-	written := map[string]bool{}
-	if err := syncConfigMap(cm, K8sTarget{Name: "routes", Dir: dir}, written); err == nil {
-		t.Fatal("expected injected failure")
+	// 等防抖定时器触发、signalFn 进入阻塞(在途回调已持有 WaitGroup 计数)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("debounced trigger never entered signalFn")
 	}
 
-	// restore(测试收尾前 defer 已把 writeKeyFn 换回真实现)之后,重试循环若仍在跑,
-	// 会继续调用 writeKeyFn(此时已是真实现)写 dir → -race 下与 ReadDir 竞争。
-	// 修复后:重试循环持有 stop channel,restore 时关闭,循环退出。
-	last := atomic.LoadInt32(&calls)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		time.Sleep(50 * time.Millisecond)
+	// 在途回调未返回时 close(stop):收尾必须等它退净才返回
+	close(stop)
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runK8sWatchOnce: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runK8sWatchOnce did not exit after stop (in-flight callback not awaited)")
 	}
-	// restore 后 2 秒内调用计数不得再增长(循环已停)
-	final := atomic.LoadInt32(&calls)
-	if final != last {
-		t.Fatalf("retry loop kept running after restore: %d -> %d calls", last, final)
+
+	// 返回后注入点不得再被触碰:静置数个防抖窗口,计数不得增长
+	time.Sleep(5 * debounceWindow)
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("signalFn touched after shutdown: %d calls, want exactly 1", got)
+	}
+
+	// informer 已停:更新 CM 不得再触发落盘或信号
+	cm.Data["a.conf"] = "v2"
+	if _, err := client.CoreV1().ConfigMaps("prod").Update(context.TODO(), cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * debounceWindow)
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("signalFn fired after shutdown on CM update: %d calls, want 1", got)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "a.conf")); err != nil || string(b) != "v1" {
+		t.Fatalf("a.conf = %q (err %v) after shutdown: informer should be stopped", b, err)
 	}
 }
 

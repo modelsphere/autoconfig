@@ -12,10 +12,11 @@
 // 常驻 sidecar 首次 informer sync 也会全量写一遍（幂等，rename 覆盖同内容无副作用）。
 //
 // 一致性模型（PR #26 评审后修订）：落盘单位从「单个 key」提升为「一整轮」。
-// 每轮先在目标目录的兄弟暂存目录里构建完整快照，构建成功后一次性 rename 原子交换到线上目录
-// （kubelet ..data 模式）；构建中途失败的轮次完全不触碰线上目录，读者要么看到上一轮完整快照、
-// 要么看到本轮完整快照，不存在半新半旧混合态。manifest（written 集合）随快照一起持久化在
-// 线上目录的隐藏文件里，跨轮/跨进程（seed 与 sidecar）共享。
+// 每轮先在目标目录的兄弟暂存目录里构建完整快照，构建成功后经两次 rename 换位到线上目录
+// （线上→备份、暂存→线上，kubelet ..data 模式）；构建中途失败的轮次完全不触碰线上目录。
+// 两次 rename 之间线上目录短暂不存在，读者可能见到 ENOENT，但绝不会见到半新半旧混合态。
+// manifest（written 集合）随快照一起持久化在线上目录的隐藏文件里，跨轮/跨进程（seed 与
+// sidecar）共享。
 package reload
 
 import (
@@ -67,7 +68,9 @@ func ParseK8sTargets(specs []string) ([]K8sTarget, error) {
 }
 
 // manifestFile 持久化 written 集合的隐藏文件名，与 key 同目录存放。
-// key 是 DNS-1123 名（不会以 . 开头），隐藏文件名不会与 key 冲突。
+// ConfigMap key 允许 '.'（仅 ".." 前缀被保留），".autoconfig-written" 本身就是合法 key，
+// 理论上可与 manifest 冲突（届时该 key 会被 manifest 覆盖）；实际配置 key 由运维选定，
+// 取这个名字的概率可忽略，不做特殊处理。
 const manifestFile = ".autoconfig-written"
 
 // atomicWriteKey 把一个 key 原子写入 dir：临时文件（同目录保证同文件系统）+ fsync + rename。
@@ -185,9 +188,18 @@ func copyEntry(src, dst string) error {
 // 线上原件在交换前始终原地不动），绝不动它们。
 // written 由调用方持有并跨轮传递；nil 时从线上目录的 manifest 读回（SeedOnce 与
 // sandbox 重建重跑的 init 容器靠它恢复上一轮集合，避免旧 manifest 被空集合覆盖）。
+// 轮内变更先落在本地副本，交换成功后才提交回调用方的 map：失败轮的内存集合与线上
+// manifest 保持一致，不会把已从 CM 消失的 key 留在内存里反复当外部文件搬运。
 func syncConfigMap(cm *corev1.ConfigMap, tgt K8sTarget, written map[string]bool) (err error) {
+	// 轮内工作集合：优先用调用方持有的 map 复制出本地副本，交换成功后再提交回去。
+	var next map[string]bool
 	if written == nil {
-		written = loadWritten(tgt.Dir)
+		next = loadWritten(tgt.Dir)
+	} else {
+		next = make(map[string]bool, len(written))
+		for k, v := range written {
+			next[k] = v
+		}
 	}
 
 	// 暂存目录：与线上目录同父目录（保证同一文件系统，rename 原子）。
@@ -223,7 +235,7 @@ func syncConfigMap(cm *corev1.ConfigMap, tgt K8sTarget, written map[string]bool)
 			return fmt.Errorf("configmap %s key %s: %w", cm.Name, key, err)
 		}
 		current[key] = true
-		written[key] = true
+		next[key] = true
 	}
 	// 二进制 key（BinaryData）同样落盘，与 Data 同名冲突时 CM API 本身不允许，无需去重。
 	for key, data := range cm.BinaryData {
@@ -231,25 +243,26 @@ func syncConfigMap(cm *corev1.ConfigMap, tgt K8sTarget, written map[string]bool)
 			return fmt.Errorf("configmap %s binary key %s: %w", cm.Name, key, err)
 		}
 		current[key] = true
-		written[key] = true
+		next[key] = true
 	}
-	for key := range written {
+	for key := range next {
 		if !current[key] {
 			// 只删我们写过的：暂存目录里其余文件已原样搬入，不受影响。
 			if err := os.Remove(filepath.Join(staging, key)); err != nil && !os.IsNotExist(err) {
 				return fmt.Errorf("remove stale key %s in staging: %w", key, err)
 			}
-			delete(written, key)
+			delete(next, key)
 		}
 	}
 
 	// 新 manifest 随快照一起落盘：交换成功后它就是下一轮的上一轮集合。
-	if err := saveWritten(staging, written); err != nil {
+	if err := saveWritten(staging, next); err != nil {
 		return fmt.Errorf("save manifest: %w", err)
 	}
 
 	// 原子交换：线上目录先让位到备份位，暂存目录顶上，随后清理备份。
-	// 两个 rename 都在同一文件系统内，对读者而言要么见旧目录要么见新目录。
+	// 两个 rename 都在同一文件系统内；两步之间线上目录短暂不存在，读者可能见到
+	// ENOENT，但绝不会见到半新半旧的混合目录。
 	if err := os.MkdirAll(filepath.Dir(tgt.Dir), 0o755); err != nil {
 		return fmt.Errorf("mkdir parent of %s: %w", tgt.Dir, err)
 	}
@@ -270,6 +283,16 @@ func syncConfigMap(cm *corev1.ConfigMap, tgt K8sTarget, written map[string]bool)
 		return fmt.Errorf("swap staging in: %w", err)
 	}
 	os.RemoveAll(backup) // 交换成功,清理旧快照;失败只留垃圾,不影响正确性
+
+	// 交换成功，把轮内集合提交回调用方持有的 map（失败轮在上面已提前返回，不动它）。
+	if written != nil {
+		for k := range written {
+			delete(written, k)
+		}
+		for k, v := range next {
+			written[k] = v
+		}
+	}
 	return nil
 }
 
