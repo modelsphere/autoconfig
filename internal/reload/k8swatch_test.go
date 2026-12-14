@@ -2,13 +2,18 @@ package reload
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 )
@@ -111,6 +116,193 @@ func TestSyncConfigMapLifecycle(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "manual.txt")); err != nil {
 		t.Fatal("manual.txt must not be touched")
+	}
+}
+
+// ---- Blocker 1:一轮中途失败,线上目录保持上一轮完整状态 ----
+//
+// 注入 writeKeyFn 让 b.conf 写失败:失败轮次不得触碰线上目录——a.conf 仍是旧值,
+// b.conf/c.conf 仍是旧值,目录里也没有半截临时文件。修复采用「整轮先在兄弟暂存目录
+// 构建好,再一次性 rename 原子交换」(kubelet ..data 模式),失败轮次只留暂存目录。
+func TestSyncPersistentFailureNoSignal(t *testing.T) {
+	dir := t.TempDir()
+
+	// 首轮成功:三个 key 落盘
+	cm1 := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "routes"},
+		Data: map[string]string{"a.conf": "old", "b.conf": "old", "c.conf": "old"}}
+	written := map[string]bool{}
+	if err := syncConfigMap(cm1, K8sTarget{Name: "routes", Dir: dir}, written); err != nil {
+		t.Fatal(err)
+	}
+
+	// 第二轮:写 b.conf 时注入失败
+	origWrite := writeKeyFn
+	defer func() { writeKeyFn = origWrite }()
+	writeKeyFn = func(d, name string, data []byte) error {
+		if name == "b.conf" {
+			return fmt.Errorf("injected failure on the second key")
+		}
+		return atomicWriteKey(d, name, data)
+	}
+
+	cm2 := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "routes"},
+		Data: map[string]string{"a.conf": "new", "b.conf": "new", "c.conf": "new"}}
+	err := syncConfigMap(cm2, K8sTarget{Name: "routes", Dir: dir}, written)
+	if err == nil {
+		t.Fatal("expected injected failure to propagate")
+	}
+
+	// 线上目录保持上一轮完整状态:全部旧值,无混合
+	for name, want := range map[string]string{"a.conf": "old", "b.conf": "old", "c.conf": "old"} {
+		got, rerr := os.ReadFile(filepath.Join(dir, name))
+		if rerr != nil || string(got) != want {
+			t.Fatalf("%s = %q (err %v), want %q: failed round leaked into live dir", name, got, rerr, want)
+		}
+	}
+	// 失败轮次不留半截临时文件（manifest 隐藏文件是第一轮的合法产物，不计入）
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 4 {
+		t.Fatalf("live dir should hold exactly the 3 old keys + manifest, got %d entries", len(entries))
+	}
+	for _, e := range entries {
+		if e.Name() != manifestFile && !strings.HasSuffix(e.Name(), ".conf") {
+			t.Fatalf("unexpected leftover entry %q in live dir", e.Name())
+		}
+	}
+}
+
+// ---- Blocker 2:SeedOnce 不得覆盖既有 manifest(emptyDir 存活、sandbox 重建重跑 init) ----
+//
+// 上一轮 manifest 记了 {a,b};sandbox 重建后 init 容器重跑,本轮 CM 只有 {a}。
+// 若用空 map 覆盖,b.conf 变孤儿;loadWritten 保留 manifest,b.conf 被正确清掉。
+func TestSeedOncePreservesWrittenManifest(t *testing.T) {
+	dir := t.TempDir()
+
+	// 第一遍 seed:两个 key
+	cmAB := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cart-workers", Namespace: "prod"},
+		Data: map[string]string{"a.conf": "A", "b.conf": "B"}}
+	client := k8sfake.NewSimpleClientset(cmAB)
+	origClient := newK8sClient
+	defer func() { newK8sClient = origClient }()
+	newK8sClient = func(string) (kubernetes.Interface, error) { return client, nil }
+
+	if err := SeedOnce("prod", []K8sTarget{{Name: "cart-workers", Dir: dir}}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟 sandbox 重建:emptyDir 存活(目录还在),CM 缩到只剩 a.conf,init 容器重跑
+	if err := client.CoreV1().ConfigMaps("prod").Delete(context.TODO(), "cart-workers", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cmA := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cart-workers", Namespace: "prod"},
+		Data: map[string]string{"a.conf": "A"}}
+	if _, err := client.CoreV1().ConfigMaps("prod").Create(context.TODO(), cmA, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SeedOnce("prod", []K8sTarget{{Name: "cart-workers", Dir: dir}}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "b.conf")); !os.IsNotExist(err) {
+		t.Fatal("b.conf orphaned: second seed overwrote the manifest instead of loading it")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a.conf")); err != nil {
+		t.Fatal("a.conf missing after second seed")
+	}
+}
+
+// ---- 阻塞级第3项:第一个 target 的 informer 同步失败不饿死后续 target ----
+//
+// 两个 target,第一个的 List 永远失败(其 informer 永不 HasSynced),第二个正常。
+// 修复后:先启动全部 informer,再并行等待各自 HasSynced;第一个等待超时/失败只影响
+// 第一个 target,第二个照常完成首轮落盘。
+func TestFailingTargetDoesNotStarveLaterTargets(t *testing.T) {
+	dirA, dirB := t.TempDir(), t.TempDir()
+	cmB := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cart-workers", Namespace: "prod"},
+		Data: map[string]string{"config.yaml": "w1"}}
+
+	client := k8sfake.NewSimpleClientset(cmB)
+	// 第一个 target 的 List 永远失败 → 其 informer 永不 HasSynced
+	client.PrependReactor("list", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		listAct := action.(k8stesting.ListAction)
+		if listAct.GetListRestrictions().Fields.String() == "metadata.name=routes" {
+			return true, nil, fmt.Errorf("injected: list for target A always fails")
+		}
+		return false, nil, nil
+	})
+
+	origClient, origSignal, origDebounce := newK8sClient, signalFn, debounceWindow
+	defer func() { newK8sClient, signalFn, debounceWindow = origClient, origSignal, origDebounce }()
+	newK8sClient = func(string) (kubernetes.Interface, error) { return client, nil }
+	fired := make(chan struct{}, 16)
+	signalFn = func(procMatch, sockDir, confDir string) { fired <- struct{}{} }
+	debounceWindow = 50 * time.Millisecond
+
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- runK8sWatchOnce("prod", []K8sTarget{
+			{Name: "routes", Dir: dirA},       // 同步永远失败
+			{Name: "cart-workers", Dir: dirB}, // 必须照常工作
+		}, "cache-aware-router", "", "", stop)
+	}()
+
+	// 第二个 target 的首轮落盘必须照常发生
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dirB, "config.yaml")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("second target was starved by the first target's sync failure")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 收尾：先停掉后台 watch 协程再让 defer 恢复全局注入，
+	// 否则残留 informer 协程与后续测试对 writeKeyFn/newK8sClient 的改写在 -race 下竞争。
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runK8sWatchOnce did not exit after stop")
+	}
+}
+
+// ---- 第4项:-race 下 deferred restore 后泄漏 goroutine 不再写测试临时目录 ----
+//
+// 注入 writeKeyFn 失败触发重试循环;restore 恢复真实现后,重试循环必须停止
+// (stop channel 关闭),不得在测试清理期间继续写目录。
+func TestRetryLoopStopsAfterRestore(t *testing.T) {
+	dir := t.TempDir()
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "routes"},
+		Data: map[string]string{"a.conf": "v1"}}
+
+	var calls int32
+	origWrite := writeKeyFn
+	defer func() { writeKeyFn = origWrite }()
+	writeKeyFn = func(d, name string, data []byte) error {
+		atomic.AddInt32(&calls, 1)
+		return fmt.Errorf("injected: always fail")
+	}
+
+	written := map[string]bool{}
+	if err := syncConfigMap(cm, K8sTarget{Name: "routes", Dir: dir}, written); err == nil {
+		t.Fatal("expected injected failure")
+	}
+
+	// restore(测试收尾前 defer 已把 writeKeyFn 换回真实现)之后,重试循环若仍在跑,
+	// 会继续调用 writeKeyFn(此时已是真实现)写 dir → -race 下与 ReadDir 竞争。
+	// 修复后:重试循环持有 stop channel,restore 时关闭,循环退出。
+	last := atomic.LoadInt32(&calls)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	// restore 后 2 秒内调用计数不得再增长(循环已停)
+	final := atomic.LoadInt32(&calls)
+	if final != last {
+		t.Fatalf("retry loop kept running after restore: %d -> %d calls", last, final)
 	}
 }
 

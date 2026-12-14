@@ -10,6 +10,12 @@
 // 启动时序：CART 启动即读配置文件、缺失即退出（cache_aware_router/src/main.rs AppConfig::load
 // 失败 exit(1)），故提供 --seed-once 一次性模式跑 initContainer，在主容器启动前完成首轮全量落盘；
 // 常驻 sidecar 首次 informer sync 也会全量写一遍（幂等，rename 覆盖同内容无副作用）。
+//
+// 一致性模型（PR #26 评审后修订）：落盘单位从「单个 key」提升为「一整轮」。
+// 每轮先在目标目录的兄弟暂存目录里构建完整快照，构建成功后一次性 rename 原子交换到线上目录
+// （kubelet ..data 模式）；构建中途失败的轮次完全不触碰线上目录，读者要么看到上一轮完整快照、
+// 要么看到本轮完整快照，不存在半新半旧混合态。manifest（written 集合）随快照一起持久化在
+// 线上目录的隐藏文件里，跨轮/跨进程（seed 与 sidecar）共享。
 package reload
 
 import (
@@ -60,6 +66,10 @@ func ParseK8sTargets(specs []string) ([]K8sTarget, error) {
 	return targets, nil
 }
 
+// manifestFile 持久化 written 集合的隐藏文件名，与 key 同目录存放。
+// key 是 DNS-1123 名（不会以 . 开头），隐藏文件名不会与 key 冲突。
+const manifestFile = ".autoconfig-written"
+
 // atomicWriteKey 把一个 key 原子写入 dir：临时文件（同目录保证同文件系统）+ fsync + rename。
 // rename 在 POSIX 语义下对读者原子——正在读旧内容的进程要么见旧文件要么见新文件，不会读到半截。
 func atomicWriteKey(dir, name string, data []byte) error {
@@ -97,17 +107,119 @@ func atomicWriteKey(dir, name string, data []byte) error {
 	return nil
 }
 
-// syncConfigMap 把 CM 当前内容与落盘目录对齐：写/更新全部 key，删掉「上一轮由我们写过、
-// 本轮已从 CM 消失」的文件（模型删除后其 conf key 消失，文件不删则 nginx 继续路由到死模型）。
-// 只删 written 集合内的文件——目录里可能有别的挂载物/手工文件，绝不动它们。
-// written 由调用方持有并跨轮传递（幂等：同内容 rename 覆盖无副作用）。
-func syncConfigMap(cm *corev1.ConfigMap, tgt K8sTarget, written map[string]bool) error {
-	if written == nil {
-		written = map[string]bool{}
+// writeKeyFn 独立成 var 便于单测注入写失败（syncConfigMap 经它落盘单个 key）。
+var writeKeyFn = atomicWriteKey
+
+// loadWritten 从 dir 读回上一轮持久化的 written 集合（manifest）。
+// 文件缺失（首次落盘/目录被清空）返回空集合，不视为错误。
+func loadWritten(dir string) map[string]bool {
+	written := map[string]bool{}
+	b, err := os.ReadFile(filepath.Join(dir, manifestFile))
+	if err != nil {
+		return written
 	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			written[line] = true
+		}
+	}
+	return written
+}
+
+// saveWritten 把 written 集合持久化到 dir（随快照交换落盘，见 syncConfigMap）。
+func saveWritten(dir string, written map[string]bool) error {
+	names := make([]string, 0, len(written))
+	for k := range written {
+		names = append(names, k)
+	}
+	sortStrings(names)
+	return atomicWriteKey(dir, manifestFile, []byte(strings.Join(names, "\n")))
+}
+
+// sortStrings 简单升序排序，避免为一个小排序引入 sort 包依赖差异。
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+// copyEntry 把一个文件或目录原样复制到 dst（保留权限位）。
+// 复制而非 rename：失败轮次要能整目录丢弃重来，线上目录里的原文件必须原地不动。
+func copyEntry(src, dst string) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(dst, data, info.Mode().Perm())
+	}
+	if err := os.MkdirAll(dst, info.Mode().Perm()); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if err := copyEntry(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// syncConfigMap 把 CM 当前内容与落盘目录对齐（PR #26 评审后修订：整轮原子交换）。
+//
+// 流程：先在 tgt.Dir 的兄弟暂存目录里构建本轮完整快照——写/更新全部 key、按上一轮
+// manifest 删掉「我们写过、本轮已从 CM 消失」的 key、写回新 manifest；全部成功后把
+// 暂存目录 rename 成线上目录（旧目录先 rename 到备份位，交换成功后删除）。
+// 构建中途失败的轮次完全不触碰线上目录：读者要么见上一轮完整快照，要么见本轮完整快照，
+// 失败轮次留下的暂存目录由本函数清理。
+// 目录里可能有别的挂载物/手工文件——交换前把它们复制进暂存目录（复制而非搬移，
+// 线上原件在交换前始终原地不动），绝不动它们。
+// written 由调用方持有并跨轮传递；nil 时从线上目录的 manifest 读回（SeedOnce 与
+// sandbox 重建重跑的 init 容器靠它恢复上一轮集合，避免旧 manifest 被空集合覆盖）。
+func syncConfigMap(cm *corev1.ConfigMap, tgt K8sTarget, written map[string]bool) (err error) {
+	if written == nil {
+		written = loadWritten(tgt.Dir)
+	}
+
+	// 暂存目录：与线上目录同父目录（保证同一文件系统，rename 原子）。
+	staging := tgt.Dir + ".staging"
+	backup := tgt.Dir + ".backup"
+	defer func() {
+		if err != nil {
+			os.RemoveAll(staging) // 失败轮次：暂存目录里只有复制物与本轮半成品，整目录丢弃
+		}
+	}()
+	if err = os.RemoveAll(staging); err != nil {
+		return fmt.Errorf("clear staging %s: %w", staging, err)
+	}
+	if err = os.MkdirAll(staging, 0o755); err != nil {
+		return fmt.Errorf("mkdir staging %s: %w", staging, err)
+	}
+
+	// 把线上目录里非我们管理的文件复制进暂存目录（保留挂载物/手工文件）。
+	if entries, err := os.ReadDir(tgt.Dir); err == nil {
+		for _, e := range entries {
+			if e.Name() == manifestFile {
+				continue // manifest 由本轮重建
+			}
+			if err := copyEntry(filepath.Join(tgt.Dir, e.Name()), filepath.Join(staging, e.Name())); err != nil {
+				return fmt.Errorf("carry over %s: %w", e.Name(), err)
+			}
+		}
+	}
+
 	current := map[string]bool{}
 	for key, data := range cm.Data {
-		if err := atomicWriteKey(tgt.Dir, key, []byte(data)); err != nil {
+		if err := writeKeyFn(staging, key, []byte(data)); err != nil {
 			return fmt.Errorf("configmap %s key %s: %w", cm.Name, key, err)
 		}
 		current[key] = true
@@ -115,7 +227,7 @@ func syncConfigMap(cm *corev1.ConfigMap, tgt K8sTarget, written map[string]bool)
 	}
 	// 二进制 key（BinaryData）同样落盘，与 Data 同名冲突时 CM API 本身不允许，无需去重。
 	for key, data := range cm.BinaryData {
-		if err := atomicWriteKey(tgt.Dir, key, data); err != nil {
+		if err := writeKeyFn(staging, key, data); err != nil {
 			return fmt.Errorf("configmap %s binary key %s: %w", cm.Name, key, err)
 		}
 		current[key] = true
@@ -123,12 +235,41 @@ func syncConfigMap(cm *corev1.ConfigMap, tgt K8sTarget, written map[string]bool)
 	}
 	for key := range written {
 		if !current[key] {
-			if err := os.Remove(filepath.Join(tgt.Dir, key)); err != nil && !os.IsNotExist(err) {
-				return fmt.Errorf("remove stale key %s in %s: %w", key, tgt.Dir, err)
+			// 只删我们写过的：暂存目录里其余文件已原样搬入，不受影响。
+			if err := os.Remove(filepath.Join(staging, key)); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove stale key %s in staging: %w", key, err)
 			}
 			delete(written, key)
 		}
 	}
+
+	// 新 manifest 随快照一起落盘：交换成功后它就是下一轮的上一轮集合。
+	if err := saveWritten(staging, written); err != nil {
+		return fmt.Errorf("save manifest: %w", err)
+	}
+
+	// 原子交换：线上目录先让位到备份位，暂存目录顶上，随后清理备份。
+	// 两个 rename 都在同一文件系统内，对读者而言要么见旧目录要么见新目录。
+	if err := os.MkdirAll(filepath.Dir(tgt.Dir), 0o755); err != nil {
+		return fmt.Errorf("mkdir parent of %s: %w", tgt.Dir, err)
+	}
+	if err := os.RemoveAll(backup); err != nil {
+		return fmt.Errorf("clear backup %s: %w", backup, err)
+	}
+	if err := os.Rename(tgt.Dir, backup); err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("move live dir aside: %w", err)
+		}
+		// 线上目录不存在（首次落盘）：无需让位。
+	}
+	if err := os.Rename(staging, tgt.Dir); err != nil {
+		// 交换失败：把备份搬回去，线上目录保持上一轮状态。
+		if rb := os.Rename(backup, tgt.Dir); rb != nil {
+			return fmt.Errorf("swap staging in (%v) and rollback also failed (%v)", err, rb)
+		}
+		return fmt.Errorf("swap staging in: %w", err)
+	}
+	os.RemoveAll(backup) // 交换成功,清理旧快照;失败只留垃圾,不影响正确性
 	return nil
 }
 
@@ -160,7 +301,8 @@ var (
 
 // SeedOnce 一次性模式：拉取全部目标 CM，全量落盘后返回（进程退出由调用方负责）。
 // 跑在 initContainer 里，赶在主容器启动前把 emptyDir 预热好，消除「主容器先启动读不到配置」
-// 的竞态。幂等：重复执行结果一致。
+// 的竞态。幂等：重复执行结果一致；written 为 nil 时从线上目录 manifest 恢复上一轮集合，
+// sandbox 重建重跑 init 容器不会把旧 manifest 覆盖成空集合（PR #26 评审 Blocker 2 修复）。
 func SeedOnce(namespace string, targets []K8sTarget, kubeconfig string) error {
 	client, err := newK8sClient(kubeconfig)
 	if err != nil {
@@ -171,7 +313,7 @@ func SeedOnce(namespace string, targets []K8sTarget, kubeconfig string) error {
 		if err != nil {
 			return fmt.Errorf("get configmap %s/%s: %w", namespace, tgt.Name, err)
 		}
-		if err := syncConfigMap(cm, tgt, map[string]bool{}); err != nil {
+		if err := syncConfigMap(cm, tgt, nil); err != nil {
 			return err
 		}
 		log.Printf("[reload] seeded configmap %s -> %s (%d keys)", tgt.Name, tgt.Dir, len(cm.Data)+len(cm.BinaryData))
@@ -199,25 +341,52 @@ func runK8sWatchOnce(namespace string, targets []K8sTarget, procMatch, sockDir, 
 	// confDir 约定与 fsnotify 模式一致：孤儿 socket 清理只扫第一个目标的目录（路由 conf 目录）。
 	confDir := targets[0].Dir
 
+	// informer 停机信号与退出等待（防抖回调也纳入等待，见 scheduleTrigger）。
+	// 收尾纪律：先 close(informerStop) 再 informerWg.Wait()——先发停机信号再等退出，
+	// 顺序反了会死锁（等待一个永远收不到停机信号的协程）。
+	informerStop := make(chan struct{})
+	var informerWg sync.WaitGroup // 等全部 informer 协程与未触发防抖回调真正退出
+
 	var mu sync.Mutex
 	var timer *time.Timer
+	// stopPendingTimer 停掉未触发的防抖定时器并归还其计数（Add 与回调 Done 必须配平：
+	// Stop 成功=回调永不执行，须由这里 Done；Stop 失败=回调已跑或正在跑，由回调 Done）。
+	stopPendingTimer := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if timer != nil && timer.Stop() {
+			informerWg.Done()
+		}
+	}
 	scheduleTrigger := func() {
 		mu.Lock()
 		defer mu.Unlock()
-		if timer != nil {
-			timer.Stop()
+		if timer != nil && timer.Stop() {
+			informerWg.Done() // 旧定时器未触发即被替换,归还其计数
 		}
-		timer = time.AfterFunc(debounceWindow, func() { signalFn(procMatch, sockDir, confDir) })
+		// 定时器回调纳入 informerWg：停机等待会等未触发的防抖回调跑完，
+		// 保证本函数返回后不再有回调读取注入点（signalFn 等）。
+		informerWg.Add(1)
+		timer = time.AfterFunc(debounceWindow, func() {
+			defer informerWg.Done()
+			signalFn(procMatch, sockDir, confDir)
+		})
 	}
 
 	// 每个 target 一份跨轮 written 集合，syncConfigMap 靠它识别「我们写过、现已消失」的 key。
+	// 启动时从线上目录 manifest 恢复（sandbox 重建后 emptyDir 存活、manifest 随快照持久化）。
 	writtenByTarget := make([]map[string]bool, len(targets))
 	for i := range writtenByTarget {
-		writtenByTarget[i] = map[string]bool{}
+		writtenByTarget[i] = loadWritten(targets[i].Dir)
 	}
 
-	informerStop := make(chan struct{})
-	defer close(informerStop)
+	// 先启动全部 informer（PR #26 评审第3项修复）：单个 target 的 List/Watch 失败只影响
+	// 它自己的 HasSynced，不再串行阻塞后续 target 的启动与首轮落盘。
+	type targetSync struct {
+		name     string
+		informer cache.Controller
+	}
+	syncs := make([]targetSync, 0, len(targets))
 	for i, tgt := range targets {
 		lw := &cache.ListWatch{
 			ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
@@ -261,14 +430,32 @@ func runK8sWatchOnce(namespace string, targets []K8sTarget, procMatch, sockDir, 
 				scheduleTrigger()
 			},
 		}, nil)
-		go informer.Run(informerStop)
-		if ok := cache.WaitForCacheSync(informerStop, informer.HasSynced); !ok {
-			return fmt.Errorf("informer for configmap %s failed to sync", tgt.Name)
-		}
+		informerWg.Add(1)
+		go func() {
+			defer informerWg.Done()
+			informer.Run(informerStop)
+		}()
+		syncs = append(syncs, targetSync{name: tgt.Name, informer: informer})
 		log.Printf("[reload] k8s-watch %s/%s -> %s", namespace, tgt.Name, tgt.Dir)
+	}
+
+	// 统一等待各自 HasSynced：某个 target 永不 sync 只阻塞它自己的等待，其余 target
+	// 的 informer 已在跑、回调照常落盘。WaitForCacheSync 返回 false 仅发生在 stop 关闭时
+	// （HasSynced 本身不报错），那是进程/测试的正常收尾，返回 nil 而非错误——否则收尾
+	// 与「等待 HasSynced」赛跑，测试会偶发拿到假失败。
+	for _, s := range syncs {
+		if ok := cache.WaitForCacheSync(stop, s.informer.HasSynced); !ok {
+			close(informerStop)  // 先发停机信号
+			stopPendingTimer()   // 停掉未触发的防抖定时器并归还计数
+			informerWg.Wait()    // 再等 informer 退净,返回后不再有回调触碰注入点
+			return nil
+		}
 	}
 	log.Printf("[reload] k8s-watch mode active (%d configmaps) -> SIGHUP process matching %q", len(targets), procMatch)
 
 	<-stop // informer 在后台跑,阻塞至进程退出或测试收尾
+	close(informerStop)
+	stopPendingTimer()
+	informerWg.Wait() // 等全部 informer 协程退出,返回后不再有任何回调触碰注入点
 	return nil
 }
