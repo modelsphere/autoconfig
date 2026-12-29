@@ -182,7 +182,7 @@ type GatewaySpec struct {
 	// "<namespace>/<ingressName>".
 	//
 	// Set it when the Higress gateway belongs to a platform rather than to this controller.
-	// The controller then creates and deletes no Ingress at all - not the direct one, not the
+	// The controller then publishes no Ingress of its own - not the direct one, not the
 	// bound one - and attaches what it manages to the route named here instead.
 	//
 	// Omitted is what every deployment has today: the controller creates llm-fleet-<name>
@@ -194,6 +194,18 @@ type GatewaySpec struct {
 	// one of the two matches no route at all, and neither the API server, nor Higress, nor
 	// this controller has anything to report about it - so the format is one shape, checked
 	// here, rather than a rule each caller has to know.
+	//
+	// The Ingress must exist and must say this fleet may attach to it:
+	//
+	//	metadata.annotations["routing.modelsphere.dev/allowed-fleet"]: "<namespace>/<fleet>"
+	//
+	// Without that, write access to ModelFleet in one namespace would be enough to replace the
+	// routing table of any route on the gateway. Consent belongs to the route's owner, and the
+	// annotation is on the object only they write.
+	//
+	// Accepted only on an install that does not manage key-auth. Whoever owns the route also
+	// authenticates its callers: were the allow-list ours, withdrawing it would leave the
+	// owner's still-live route with none, which on this gateway means open.
 	//
 	// ⚠ Taking this fleet offline means something different on a route somebody else owns.
 	// With its own Ingress the controller deletes it and the gateway answers 404; here all it
@@ -452,6 +464,19 @@ type MemberStatus struct {
 	MaxConcurrency int32 `json:"maxConcurrency,omitempty"`
 }
 
+// AppliedExternalRoute is one gateway-owned route this fleet has written rules for.
+type AppliedExternalRoute struct {
+	// GatewayNamespace: the namespace of the WasmPlugin objects carrying the rules.
+	GatewayNamespace string `json:"gatewayNamespace"`
+	// Route: the route as those rules name it - without a namespace for an Ingress in the
+	// gateway's own namespace, "<namespace>/<name>" for any other.
+	Route string `json:"route"`
+	// Plugins: the WasmPlugins that may carry a rule of this fleet's for the route.
+	// +optional
+	// +listType=set
+	Plugins []string `json:"plugins,omitempty"`
+}
+
 // ModelFleetStatus is written only by this controller, through the status subresource.
 type ModelFleetStatus struct {
 	// ObservedGeneration: the spec generation this status reflects. Equal to
@@ -504,12 +529,17 @@ type ModelFleetStatus struct {
 	// fleet's Ingress reference forever, with nothing in the CR pointing at them.
 	// +optional
 	AppliedGatewayNamespace string `json:"appliedGatewayNamespace,omitempty"`
-	// AppliedExternalRoute: the gateway-owned route this fleet's rules were last written to.
-	// Repointing spec.gateway.externalRoute has to withdraw them from the previous route, and
-	// the spec no longer says which one that was - the same reason
-	// appliedGatewayNamespace exists, one level down.
+	// AppliedExternalRoutes: every gateway-owned route that may carry a rule of this fleet's,
+	// and in which plugins. Written BEFORE the rules are, and trimmed only after they have
+	// been withdrawn, so it is what teardown goes by: the spec says what is wanted, which is
+	// not evidence that anything was ever written - and on a route somebody else owns,
+	// withdrawing a rule we did not write deletes theirs.
+	//
+	// Being listed here is also what holding a route means: another fleet is refused on it
+	// until the entry is gone.
 	// +optional
-	AppliedExternalRoute string `json:"appliedExternalRoute,omitempty"`
+	// +listType=atomic
+	AppliedExternalRoutes []AppliedExternalRoute `json:"appliedExternalRoutes,omitempty"`
 	// LastSyncTime: when this fleet's status was last written — on every pass that changed
 	// something, including the ones that failed before writing anything to the gateway, and
 	// otherwise once per resync interval as a heartbeat. It is NOT stamped on every pass:

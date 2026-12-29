@@ -27,8 +27,22 @@ func sharedGatewayFleet(route string) *routingv1.ModelFleet {
 }
 
 // sharedGatewayReconciler: a reconciler configured the way a platform-owned install is.
+//
+// The route each fleet names exists and allows it, unless the test brings that Ingress itself.
 func sharedGatewayReconciler(t *testing.T, objs ...client.Object) (*ModelFleetReconciler, client.Client) {
 	t.Helper()
+	have := map[string]bool{}
+	for _, o := range objs {
+		if _, ok := o.(*networkingv1.Ingress); ok {
+			have[o.GetNamespace()+"/"+o.GetName()] = true
+		}
+	}
+	for _, o := range objs {
+		if f, ok := o.(*routingv1.ModelFleet); ok && f.Spec.Gateway.ExternalRoute != "" && !have[f.Spec.Gateway.ExternalRoute] {
+			objs = append(objs, platformIngress(f.Spec.Gateway.ExternalRoute, fleetRef(f)))
+			have[f.Spec.Gateway.ExternalRoute] = true
+		}
+	}
 	r, c := newFleetReconciler(t, objs...)
 	p, err := ParsePluginPolicy("ai-backend-router,ai-stream-guard", "none")
 	if err != nil {
@@ -38,6 +52,76 @@ func sharedGatewayReconciler(t *testing.T, objs ...client.Object) (*ModelFleetRe
 	// Bindings are entries in key-auth's allow-list, which this install does not write.
 	r.ConsumersServed = false
 	return r, c
+}
+
+// platformIngress: a route the gateway's owner publishes, allowing one fleet.
+func platformIngress(ref, allowed string) *networkingv1.Ingress {
+	ns, name, _ := strings.Cut(ref, "/")
+	ing := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
+	if allowed != "" {
+		ing.Annotations = map[string]string{allowedFleetAnnotation: allowed}
+	}
+	return ing
+}
+
+func routeRule(ingress ...any) map[string]any {
+	return map[string]any{"ingress": ingress, "config": map[string]any{"x": "y"}}
+}
+
+// readyRoutes: the two ModelRoutes the fixture's members name, plus whatever the test adds.
+func readyRoutes(objs ...client.Object) []client.Object {
+	return append(objs,
+		modelRoute("glm-53-h100", "llm-route", "glm-53-h100", 2, true),
+		modelRoute("glm-53-ascend", "llm-route", "glm-53-ascend", 1, true))
+}
+
+func applied(ns, route string, plugins ...string) []routingv1.AppliedExternalRoute {
+	return []routingv1.AppliedExternalRoute{{GatewayNamespace: ns, Route: route, Plugins: plugins}}
+}
+
+func deleting(f *routingv1.ModelFleet) *routingv1.ModelFleet {
+	now := metav1.Now()
+	f.DeletionTimestamp = &now
+	return f
+}
+
+func getFleet(t *testing.T, c client.Client) *routingv1.ModelFleet {
+	t.Helper()
+	var f routingv1.ModelFleet
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "llm-route", Name: "glm-5.3"}, &f); err != nil {
+		t.Fatalf("get fleet: %v", err)
+	}
+	return &f
+}
+
+// rulesFor counts the rules a plugin has for one route.
+func rulesFor(t *testing.T, c client.Client, ns, plugin, route string) int {
+	t.Helper()
+	n := 0
+	for _, item := range getPluginIn(t, c, ns, plugin) {
+		if ruleBindsTo(item, route) {
+			n++
+		}
+	}
+	return n
+}
+
+func wantRules(t *testing.T, c client.Client, ns, plugin, route string, want int) {
+	t.Helper()
+	if got := rulesFor(t, c, ns, plugin, route); got != want {
+		t.Errorf("%s/%s has %d rule(s) for %q, want %d", ns, plugin, got, route, want)
+	}
+}
+
+func wantCond(t *testing.T, c client.Client, typ string, st metav1.ConditionStatus, reason, msg string) {
+	t.Helper()
+	cond := fleetCond(t, c, typ)
+	if cond == nil {
+		t.Fatalf("no %s condition", typ)
+	}
+	if cond.Status != st || cond.Reason != reason || !strings.Contains(cond.Message, msg) {
+		t.Errorf("%s = %s/%s %q, want %s/%s containing %q", typ, cond.Status, cond.Reason, cond.Message, st, reason, msg)
+	}
 }
 
 func fleetCond(t *testing.T, c client.Client, condType string) *metav1.Condition {
@@ -211,11 +295,13 @@ func TestExternalRouteConflictLetsTheIncumbentKeepIt(t *testing.T) {
 	// hold with no route-conflict check at all. Verified by removing the check and watching
 	// this test keep passing.
 	older.Spec.ModelName = "glm-5.3-other"
+	older.Status.AppliedExternalRoutes = applied("higress-system", "platform-route-glm", "ai-backend-router")
 
 	newcomer := sharedGatewayFleet("higress-system/platform-route-glm")
 	newcomer.CreationTimestamp = metav1.Now()
 
 	r, c := sharedGatewayReconciler(t, older, newcomer,
+		platformIngress("higress-system/platform-route-glm", "llm-route/glm-5.3"),
 		modelRoute("glm-53-h100", "llm-route", "glm-53-h100", 2, true),
 		modelRoute("glm-53-ascend", "llm-route", "glm-53-ascend", 1, true),
 		wasmPlugin("ai-backend-router"), streamGuardPlugin(),
@@ -238,7 +324,7 @@ func TestExternalRouteConflictLetsTheIncumbentKeepIt(t *testing.T) {
 // says which one that was, which is why status records it.
 func TestExternalRouteMoveWithdrawsRulesFromTheOldRoute(t *testing.T) {
 	f := sharedGatewayFleet("higress-system/platform-route-new")
-	f.Status.AppliedExternalRoute = "platform-route-old"
+	f.Status.AppliedExternalRoutes = applied("higress-system", "platform-route-old", "ai-backend-router")
 
 	r, c := sharedGatewayReconciler(t, f,
 		modelRoute("glm-53-h100", "llm-route", "glm-53-h100", 2, true),
@@ -257,10 +343,9 @@ func TestExternalRouteMoveWithdrawsRulesFromTheOldRoute(t *testing.T) {
 	if len(ings) != 1 || ings[0] != "platform-route-new" {
 		t.Fatalf("rule bound to %v, want [platform-route-new]", ings)
 	}
-	var got routingv1.ModelFleet
-	_ = c.Get(context.Background(), types.NamespacedName{Namespace: "llm-route", Name: "glm-5.3"}, &got)
-	if got.Status.AppliedExternalRoute != "platform-route-new" {
-		t.Fatalf("status.appliedExternalRoute = %q", got.Status.AppliedExternalRoute)
+	got := getFleet(t, c).Status.AppliedExternalRoutes
+	if len(got) != 1 || got[0].Route != "platform-route-new" {
+		t.Fatalf("status.appliedExternalRoutes = %+v, want the new route alone", got)
 	}
 }
 
@@ -302,7 +387,7 @@ func TestExtraPluginsCannotReachAnUnmanagedBuiltin(t *testing.T) {
 	platformStats := wasmPlugin("ai-statistics",
 		map[string]any{"ingress": []any{"platform-route-glm"}, "config": map[string]any{"attributes": []any{"theirs"}}})
 
-	r, c := newFleetReconciler(t, f,
+	r, c := sharedGatewayReconciler(t, f,
 		modelRoute("glm-53-h100", "llm-route", "glm-53-h100", 2, true),
 		modelRoute("glm-53-ascend", "llm-route", "glm-53-ascend", 1, true),
 		wasmPlugin("ai-backend-router"), streamGuardPlugin(), platformStats,
@@ -372,7 +457,7 @@ func TestStreamGuardActiveIsReportedAsACondition(t *testing.T) {
 
 // A guard the gateway owner runs, or does not, is not this controller's to claim either way.
 func TestStreamGuardNotManagedIsSaidPlainly(t *testing.T) {
-	r, c := newFleetReconciler(t,
+	r, c := sharedGatewayReconciler(t,
 		sharedGatewayFleet("higress-system/platform-route-glm"),
 		modelRoute("glm-53-h100", "llm-route", "glm-53-h100", 2, true),
 		modelRoute("glm-53-ascend", "llm-route", "glm-53-ascend", 1, true),
@@ -395,13 +480,10 @@ func TestStreamGuardNotManagedIsSaidPlainly(t *testing.T) {
 // delete, and the platform's must survive the fleet.
 func TestExternalRouteCleanupWithdrawsRulesAndLeavesTheRoute(t *testing.T) {
 	f := sharedGatewayFleet("higress-system/platform-route-glm")
-	now := metav1.Now()
-	f.DeletionTimestamp = &now
+	deleting(f)
+	f.Status.AppliedExternalRoutes = applied("higress-system", "platform-route-glm", "ai-backend-router")
 
-	platformIngress := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{
-		Name: "platform-route-glm", Namespace: "higress-system"}}
-
-	r, c := sharedGatewayReconciler(t, f, platformIngress,
+	r, c := sharedGatewayReconciler(t, f,
 		wasmPlugin("ai-backend-router",
 			map[string]any{"ingress": []any{"platform-route-glm"}, "config": map[string]any{"decisions": map[string]any{}}}),
 		streamGuardPlugin(),

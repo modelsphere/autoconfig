@@ -195,8 +195,9 @@ func runController(leaderElect bool, plugins controller.PluginPolicy) error {
 		// see nameRoutesWanted.
 		if nameRoutesWanted(served) {
 			if err := (&controller.ModelNameReconciler{
-				Client: mgr.GetClient(),
-				Scheme: mgr.GetScheme(),
+				Client:  mgr.GetClient(),
+				Scheme:  mgr.GetScheme(),
+				Plugins: plugins,
 			}).SetupWithManager(mgr); err != nil {
 				return err
 			}

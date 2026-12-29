@@ -53,7 +53,7 @@ func consumerProgrammed(c *routingv1.APIConsumer) bool {
 // A cluster without the APIConsumer CRD (an autoconfig upgraded before its CRDs) has no
 // bindings, which is exactly today's behaviour - not an error that would stop every fleet
 // from publishing.
-func bindingPlan(ctx context.Context, c client.Reader, gwNS string) (sink.BindingPlan, error) {
+func bindingPlan(ctx context.Context, c client.Reader, gwNS string, plugins PluginPolicy) (sink.BindingPlan, error) {
 	var consumers routingv1.APIConsumerList
 	if err := c.List(ctx, &consumers); err != nil && !isAbsent(err) {
 		return sink.BindingPlan{}, fmt.Errorf("list APIConsumers: %w", err)
@@ -90,7 +90,11 @@ func bindingPlan(ctx context.Context, c client.Reader, gwNS string) (sink.Bindin
 		fviews = append(fviews, sink.BindingFleet{
 			Namespace: f.Namespace, Name: f.Name, ModelName: effectiveModelName(f),
 			GatewayNS: gatewayNamespace(f), Public: isPublicRoute(f),
-			NoModelMapping: f.Spec.Gateway.UpstreamAuthSecretRef == upstreamAuthNone,
+			// ai-proxy does the rewrite, so an install that does not manage it has none for any
+			// fleet, whatever the fleet's own spec says.
+			NoModelMapping: f.Spec.Gateway.UpstreamAuthSecretRef == upstreamAuthNone ||
+				!plugins.ManagesPlugin(pluginAIProxy),
+			ExternalRoute: f.Spec.Gateway.ExternalRoute != "",
 		})
 	}
 	blocked, err := aliasesBlocked(ctx, c, gwNS)

@@ -70,6 +70,9 @@ const (
 type ModelNameReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// Plugins: the same policy ModelFleetReconciler has. Both compute the binding plan, and
+	// they have to reach the same answer.
+	Plugins PluginPolicy
 }
 
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch
@@ -87,7 +90,7 @@ func (r *ModelNameReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	// it, ai-proxy to rewrite it to the fleet's modelName. Without any of them, the plan
 	// refuses every alias (BindingPluginMissing), so there is no name route to publish - and
 	// each binding says why.
-	plan, err := bindingPlan(ctx, r.Client, gwNS)
+	plan, err := bindingPlan(ctx, r.Client, gwNS, r.Plugins)
 	if err != nil {
 		return ctrl.Result{}, err
 	}

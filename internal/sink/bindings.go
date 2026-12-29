@@ -46,6 +46,10 @@ const (
 	// ai-backend-router and the engine as sent, and answer 404. A binding of the fleet's own
 	// name needs no rewrite and is unaffected.
 	BindingFleetNoModelMapping = "FleetHasNoModelMapping"
+	// BindingFleetExternalRoute: the fleet is attached to a route the gateway's owner
+	// publishes. It has no bound route for an alias to land on, and who may call that route
+	// is the owner's to decide.
+	BindingFleetExternalRoute = "FleetOnExternalRoute"
 )
 
 // BindingConsumer is one APIConsumer of the gateway.
@@ -80,8 +84,10 @@ type BindingFleet struct {
 	GatewayNS string
 	Public    bool // authConsumers ["*"]
 	// NoModelMapping: the fleet's route has no ai-proxy rule (it opts out of the upstream
-	// credential), so nothing rewrites another name to its modelName.
+	// credential, or this install does not manage ai-proxy), so nothing rewrites another name to its modelName.
 	NoModelMapping bool
+	// ExternalRoute: the fleet publishes no route of its own (spec.gateway.externalRoute).
+	ExternalRoute bool
 }
 
 // Ref is how plans name a fleet: "namespace/name". It is also the value the model-binding
@@ -190,6 +196,11 @@ func PlanBindings(gatewayNS string, consumers []BindingConsumer, fleets []Bindin
 				verdicts = append(verdicts, refuse(m, BindingFleetOtherGateway,
 					fmt.Sprintf("fleet %s is on gateway %q, this consumer on %q", ref, f.GatewayNS, gatewayNS)))
 				continue
+			case f.ExternalRoute:
+				verdicts = append(verdicts, refuse(m, BindingFleetExternalRoute,
+					fmt.Sprintf("fleet %s is attached to a route the gateway's owner publishes "+
+						"(gateway.externalRoute), so it has no route for a binding to reach", ref)))
+				continue
 			case f.Public:
 				verdicts = append(verdicts, refuse(m, BindingFleetPublic,
 					fmt.Sprintf("fleet %s is public (authConsumers [\"*\"]): its route has no "+
@@ -211,7 +222,7 @@ func PlanBindings(gatewayNS string, consumers []BindingConsumer, fleets []Bindin
 			}
 			if m.Name != f.ModelName && f.NoModelMapping {
 				verdicts = append(verdicts, refuse(m, BindingFleetNoModelMapping,
-					fmt.Sprintf("fleet %s opts out of the upstream credential, so its route has no "+
+					fmt.Sprintf("fleet %s has no upstream credential rendered for it, so its route has no "+
 						"ai-proxy rule to rewrite %q to its modelName %q; bind %q instead", ref, m.Name,
 						f.ModelName, f.ModelName)))
 				continue

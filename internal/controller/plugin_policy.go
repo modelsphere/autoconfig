@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-
-	routingv1 "autoconfig/api/v1alpha1"
 )
 
 // PluginPolicy: which gateway plugins THIS INSTALLATION writes, and which plugins a fleet may
@@ -160,34 +158,4 @@ func (p PluginPolicy) extraAllowance() string {
 	}
 	sort.Strings(out)
 	return strings.Join(out, ", ")
-}
-
-// pluginsEverWritten: every plugin this fleet could have a rule in - the built-ins this
-// install manages, the passthrough keys in the spec, and the ones status says were written.
-// Used wherever rules have to be taken back rather than written.
-//
-// It starts from the MANAGED built-ins: withdrawing from a plugin this install does not
-// manage would delete the platform's own rule for this route, which is the same mistake as
-// writing one.
-//
-// The names from status are kept whatever the current policy says. A rule written while the
-// policy was wider is still live on the gateway, and forgetting it there is how a rule
-// outlives the object that asked for it.
-func (p PluginPolicy) pluginsEverWritten(fleet *routingv1.ModelFleet) []fleetPlugin {
-	plugins := p.builtins()
-	seen := map[string]bool{}
-	for _, fp := range plugins {
-		seen[fp.name] = true
-	}
-	for name := range fleet.Spec.Gateway.ExtraPlugins {
-		if !seen[name] {
-			plugins, seen[name] = append(plugins, fleetPlugin{name: name}), true
-		}
-	}
-	for _, name := range fleet.Status.AppliedExtraPlugins {
-		if !seen[name] {
-			plugins, seen[name] = append(plugins, fleetPlugin{name: name}), true
-		}
-	}
-	return plugins
 }

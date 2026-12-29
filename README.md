@@ -505,10 +505,21 @@ spec:
 - **停流量的语义变了**:自建 Ingress 时是删掉它、网关回 404;这里只能撤自己的规则,
   请求会打到 openresty 上没有成员路径前缀的地址 —— **502,而且仅当那条路由指向
   openresty:8080 且没有 path rewrite 时才是 fail-closed**。彻底停是路由主人的事。
-- **一条路由只能给一个 fleet**(规则是整条替换的,两个 fleet 会每个 resync 互相覆盖决策表)。
-  撞了的话**先到的赢**,后到的那个 `GatewaySynced=False` 并在消息里点名先到者。
+- **路由主人要先同意**:目标 Ingress 必须存在,并带上
+  `routing.modelsphere.dev/allowed-fleet: "<fleet 的 ns>/<fleet 名>"`。没有这一条,任何能写
+  ModelFleet 的人都能改写网关上任意一条路由的决策表。注解**丢了**只报错、保留现有规则
+  (多半是误删);注解**改成别的 fleet** 则视为移交,本 fleet 撤掉自己的规则。
+- **`key-auth` 归本装机管时,`externalRoute` 会被拒绝**。allow 名单若是我们写的,fleet 离开
+  这条路由时就得撤掉它,而路由还活着 —— 那就成了开放路由。
+- **一条路由同一时刻只属于一个 fleet**(规则是整条替换的)。前一个 fleet 的规则撤干净之前,
+  后一个会被拒绝并在消息里看到前者的名字。
+- **清理只看 `status.appliedExternalRoutes`**:写规则之前先记下网关 ns、路由和插件,撤掉之后才
+  划掉。spec 只说明想要什么,不能证明写过什么;在别人的路由上撤一条不是自己写的规则,
+  就是删别人的。
+- **迁移是先立后破**:新路由的规则全部写成功后,才拆 fleet 自己的 Ingress 和旧路由上的规则。
 - **`StreamGuardActive` condition**:断流防护到底有没有在这条路由上跑,以及没跑的原因
-  (`Active` / `PluginAbsent` / `NoDetectors` / `DisabledBySpec` / `NotManagedHere`)。
+  (`Active` / `ActiveFromExtraPlugins` / `PluginAbsent` / `NoDetectors` / `DisabledBySpec` /
+  `OverrideNotWritten` / `WriteFailed` / `AllMembersDisabled` / `NotManagedHere`)。
   插件缺失原先是**静默**的 —— 从外面看,「这条路由没防护」和「有防护」长得一模一样。
   告警规则匹配 condition,匹配不了散文。
 
@@ -654,11 +665,11 @@ spec:
   401,不只是那一个名字。被拒的原因照样写在 `status.models` 里。
 - **拒绝**(写在 `status.models`,`ModelsResolved=False`,被拒的绑定哪儿也不路由):fleet 不在本 ns
   (`FleetNotFound`)、在别的网关(`FleetOnAnotherGateway`)、是公开路由 `["*"]`(`FleetIsPublic`,公开路由上
-  没有经过认证的调用方可绑)、名字是另一个 fleet 的 `modelName`(`NameIsAnotherFleet`)、同一个 consumer 名被
+  没有经过认证的调用方可绑)、挂在网关自有路由上(`FleetOnExternalRoute`)、名字是另一个 fleet 的 `modelName`(`NameIsAnotherFleet`)、同一个 consumer 名被
   两个对象占用(`ConsumerNameConflict`)。下面三条只拒**别名**(不是 fleet 自己 `modelName` 的名字),绑 fleet
   自己的 `modelName` 不受影响:网关缺 `key-auth`、`model-binding` 或 `ai-proxy` 插件(`BindingPluginMissing`)、
   fleet 在网关自己的 ns 里(`FleetInGatewayNamespace`:Higress 给网关 ns 里的 Ingress 起路由名时不带 ns,
-  名字路由的 `<ns>/<name>` 规则匹配不上)、fleet 写了 `upstreamAuthSecretRef: none`(`FleetHasNoModelMapping`:
+  名字路由的 `<ns>/<name>` 规则匹配不上)、fleet 写了 `upstreamAuthSecretRef: none` 或本装机不管 `ai-proxy`(`FleetHasNoModelMapping`:
   没有 ai-proxy 规则,也就没有 `modelMapping` 把别名换成 fleet 的 `modelName`,ai-backend-router 会回 404)。另有一个只出现在 status 里的原因:绑定本身合法,但这一轮它的名字路由没能发布
   (`NameRouteNotPublished`,比如写不了 `llm-name-unresolved` Service,原因见 message),此时
   `accepted: false`;这是暂时的,下一轮会重试,allow list 不跟着它变。
