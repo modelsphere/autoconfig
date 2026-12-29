@@ -33,14 +33,32 @@ func main() {
 	log.SetPrefix("[autoconfig] ")
 
 	leaderElect := flag.Bool("leader-elect", true, "enable leader election (HA)")
+	// Which gateway plugins this install owns. "all" (the default) is a gateway this
+	// controller owns end to end. On a platform-owned Higress, name only what is ours:
+	//   --managed-plugins=ai-backend-router,ai-stream-guard
+	// Narrowing it also decides which controllers start at all - see pluginSweepWanted.
+	managedPlugins := flag.String("managed-plugins", "all",
+		"comma-separated gateway plugins this install writes rules for, or \"all\"")
+	// What a ModelFleet may put in gateway.extraPlugins: "any" (the default), "none", or the
+	// names this install permits. The gateway's other plugins belong to whoever installed it,
+	// and on a shared gateway that decision is the operator's rather than each fleet's.
+	extraPluginsAllowed := flag.String("extra-plugins-allowed", "any",
+		"comma-separated plugin names a fleet may pass through in gateway.extraPlugins, or \"any\" / \"none\"")
 	flag.Parse()
 
-	if err := runController(*leaderElect); err != nil {
+	plugins, err := controller.ParsePluginPolicy(*managedPlugins, *extraPluginsAllowed)
+	if err != nil {
+		// Refused at startup rather than at the first reconcile: a mistyped plugin name reads
+		// as "do not manage" the plugin that was meant, and a controller that starts anyway
+		// would act on it against every fleet it owns.
+		log.Fatalf("controller: %v", err)
+	}
+	if err := runController(*leaderElect, plugins); err != nil {
 		log.Fatalf("controller: %v", err)
 	}
 }
 
-func runController(leaderElect bool) error {
+func runController(leaderElect bool, plugins controller.PluginPolicy) error {
 	ctrl.SetLogger(zap.New(zap.UseDevMode(false)))
 
 	scheme := runtime.NewScheme()
@@ -117,8 +135,11 @@ func runController(leaderElect bool) error {
 			APIReader: mgr.GetAPIReader(),
 			Scheme:    mgr.GetScheme(),
 			// Bindings only where their CRD is served: watching an unserved kind blocks the
-			// cache sync and would crash-loop this pod.
-			ConsumersServed: served["APIConsumer"],
+			// cache sync and would crash-loop this pod. And only where key-auth is ours:
+			// a binding is an entry in that plugin's allow-list, so on a gateway whose
+			// authentication belongs to somebody else there is nothing for one to write.
+			ConsumersServed: served["APIConsumer"] && consumerControllersWanted(plugins),
+			Plugins:         plugins,
 		}).SetupWithManager(mgr); err != nil {
 			return err
 		}
@@ -129,7 +150,7 @@ func runController(leaderElect bool) error {
 	// APIConsumer: who may call the gateway, and with which keys. Gated on its own CRD for
 	// the same reason - a cluster that only uses ModelRoute must not lose openresty peers
 	// over a type it never asked for.
-	if served["APIConsumer"] {
+	if served["APIConsumer"] && consumerControllersWanted(plugins) {
 		consumers := &controller.APIConsumerReconciler{
 			Client:    mgr.GetClient(),
 			APIReader: mgr.GetAPIReader(),
@@ -180,6 +201,14 @@ func runController(leaderElect bool) error {
 				return err
 			}
 		}
+	} else if !consumerControllersWanted(plugins) {
+		// Deliberately off, so no watchdog: this install does not write key-auth at all, and
+		// the CRD appearing later changes nothing about that. The watchdog below exists for
+		// the opposite case - the kind is missing by accident - and restarting the pod when
+		// the platform happens to install an APIConsumer CRD would be a restart for nothing.
+		log.Print("key-auth is not in --managed-plugins: skipping the APIConsumer reconciler, " +
+			"the gateway sweep, the key-auth watch and name routes. Caller authentication, its " +
+			"consumers and the model-name routes belong to whoever owns this gateway")
 	} else {
 		// Skipped - and this one does NOT self-correct, which is why it gets a watchdog.
 		//
@@ -257,6 +286,26 @@ func servedKinds(cs kubernetes.Interface) (map[string]bool, error) {
 // served the manager exits when CacheSyncTimeout runs out. The pod then crash-loops and takes
 // ModelRoute with it on a cluster that only ever wanted ModelRoute.
 func keyAuthWatchWanted(higressServed bool) bool { return higressServed }
+
+// consumerControllersWanted: may the APIConsumer reconciler, the gateway sweep, the key-auth
+// watch and the name-route reconciler run?
+//
+// All four exist to write one plugin - key-auth, and the model-name routes that depend on its
+// consumers - so an install that does not manage it has nothing for them to do, and plenty
+// for them to break: ourGateway() claims any unlabelled key-auth in the gateway namespace, so
+// they would take over the consumer list of a gateway this install was told not to touch.
+//
+// It has to be decided HERE, at startup. Those controllers start as soon as the APIConsumer
+// CRD is served, they read no ModelFleet field, and by the time any fleet exists they are
+// already running - so no per-fleet setting can hold them back. Its own function, and its own
+// test, for the same reason nameRoutesWanted is one.
+func consumerControllersWanted(plugins controller.PluginPolicy) bool {
+	return plugins.ManagesPlugin(pluginKeyAuth)
+}
+
+// pluginKeyAuth: the plugin all four consumer-side controllers exist to write. Named here as
+// well as in the controller package so that this gate reads as what it is.
+const pluginKeyAuth = "key-auth"
 
 // nameRoutesWanted: may the name-route reconciler be registered? It watches both APIConsumer
 // and ModelFleet, and a watch on a kind that is not served blocks the cache sync, so the

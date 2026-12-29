@@ -178,6 +178,32 @@ type GatewaySpec struct {
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	Namespace string `json:"namespace,omitempty"`
+	// ExternalRoute: the gateway-owned route this fleet attaches its plugin rules to, as
+	// "<namespace>/<ingressName>".
+	//
+	// Set it when the Higress gateway belongs to a platform rather than to this controller.
+	// The controller then creates and deletes no Ingress at all - not the direct one, not the
+	// bound one - and attaches what it manages to the route named here instead.
+	//
+	// Omitted is what every deployment has today: the controller creates llm-fleet-<name>
+	// (and the bound route beside it) and owns their whole lifecycle.
+	//
+	// Always written with the namespace, even for a route in the gateway's own namespace:
+	// Higress names a route from an Ingress inside that namespace WITHOUT the prefix and from
+	// anywhere else with it, and the controller applies that rule itself. Writing the wrong
+	// one of the two matches no route at all, and neither the API server, nor Higress, nor
+	// this controller has anything to report about it - so the format is one shape, checked
+	// here, rather than a rule each caller has to know.
+	//
+	// ⚠ Taking this fleet offline means something different on a route somebody else owns.
+	// With its own Ingress the controller deletes it and the gateway answers 404; here all it
+	// can do is withdraw its own rules, and requests on the still-live route reach openresty
+	// without a member's path prefix - a 502, and only while the route points at openresty
+	// with no path rewrite. Stopping traffic for good is the route owner's to do.
+	// +optional
+	// +kubebuilder:validation:MaxLength=316
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
+	ExternalRoute string `json:"externalRoute,omitempty"`
 	// Service: the openresty Service every member's path lives behind ("ns/name:port",
 	// port defaults to 8080). The Ingress points here; the router plugin rewrites the path
 	// per member. Defaults to "<fleet ns>/openresty:8080".
@@ -478,6 +504,12 @@ type ModelFleetStatus struct {
 	// fleet's Ingress reference forever, with nothing in the CR pointing at them.
 	// +optional
 	AppliedGatewayNamespace string `json:"appliedGatewayNamespace,omitempty"`
+	// AppliedExternalRoute: the gateway-owned route this fleet's rules were last written to.
+	// Repointing spec.gateway.externalRoute has to withdraw them from the previous route, and
+	// the spec no longer says which one that was - the same reason
+	// appliedGatewayNamespace exists, one level down.
+	// +optional
+	AppliedExternalRoute string `json:"appliedExternalRoute,omitempty"`
 	// LastSyncTime: when this fleet's status was last written — on every pass that changed
 	// something, including the ones that failed before writing anything to the gateway, and
 	// otherwise once per resync interval as a heartbeat. It is NOT stamped on every pass:

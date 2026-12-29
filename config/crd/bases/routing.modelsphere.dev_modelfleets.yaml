@@ -141,6 +141,33 @@ spec:
                     enum:
                     - higress
                     type: string
+                  externalRoute:
+                    description: |-
+                      ExternalRoute: the gateway-owned route this fleet attaches its plugin rules to, as
+                      "<namespace>/<ingressName>".
+
+                      Set it when the Higress gateway belongs to a platform rather than to this controller.
+                      The controller then creates and deletes no Ingress at all - not the direct one, not the
+                      bound one - and attaches what it manages to the route named here instead.
+
+                      Omitted is what every deployment has today: the controller creates llm-fleet-<name>
+                      (and the bound route beside it) and owns their whole lifecycle.
+
+                      Always written with the namespace, even for a route in the gateway's own namespace:
+                      Higress names a route from an Ingress inside that namespace WITHOUT the prefix and from
+                      anywhere else with it, and the controller applies that rule itself. Writing the wrong
+                      one of the two matches no route at all, and neither the API server, nor Higress, nor
+                      this controller has anything to report about it - so the format is one shape, checked
+                      here, rather than a rule each caller has to know.
+
+                      ⚠ Taking this fleet offline means something different on a route somebody else owns.
+                      With its own Ingress the controller deletes it and the gateway answers 404; here all it
+                      can do is withdraw its own rules, and requests on the still-live route reach openresty
+                      without a member's path prefix - a 502, and only while the route points at openresty
+                      with no path rewrite. Stopping traffic for good is the route owner's to do.
+                    maxLength: 316
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
                   externalURL:
                     description: |-
                       ExternalURL: how clients reach this gateway from outside, e.g.
@@ -464,6 +491,13 @@ spec:
             description: ModelFleetStatus is written only by this controller, through
               the status subresource.
             properties:
+              appliedExternalRoute:
+                description: |-
+                  AppliedExternalRoute: the gateway-owned route this fleet's rules were last written to.
+                  Repointing spec.gateway.externalRoute has to withdraw them from the previous route, and
+                  the spec no longer says which one that was - the same reason
+                  appliedGatewayNamespace exists, one level down.
+                type: string
               appliedExtraPlugins:
                 description: |-
                   AppliedExtraPlugins: the gateway.extraPlugins keys this controller has actually written

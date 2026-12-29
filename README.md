@@ -450,6 +450,68 @@ reconciler 和网关巡检**都被跳过**、没人写 key-auth 的 `defaultConf
 同一个机制还有一个更安静的版本:**CRD 没升级时 `spec.gateway.streamGuard` 会被 API server
 静默裁掉** —— `disabled: true` 写进去被接受、然后被忽略,防护照旧开着。这个没法在代码里兜。
 
+### 网关是别人的:`externalRoute` + `--managed-plugins`
+
+默认形态是 **autoconfig 独占整个 Higress**:它建 Ingress、写 `key-auth` 的 allow 名单、
+把上游凭证解析进 `ai-proxy`、写 `ai-statistics`、管 `model-binding` 的名字路由。
+网关归平台所有时,这些都已经有主了 —— 路由选择、调用方鉴权、上游凭证、计费全是平台的。
+
+两个旋钮,作用域不同,**不要当成一个「共享网关模式」**:
+
+| | 放哪 | 管什么 |
+|---|---|---|
+| `spec.gateway.externalRoute` | **每个 fleet** | 规则挂到哪条路由上;填了就不建任何 Ingress |
+| `--managed-plugins` | **每个装机** | 这个装机写哪些插件的规则 |
+
+挂哪条路由天生是每个 fleet 各自的事,而「谁拥有这个网关」是装机形态 —— 同一个网关上两个
+fleet 对「谁写 key-auth」给出不同答案,不是任何东西能收场的状态。
+
+```bash
+# 平台自有网关:只管分流和断流防护
+--managed-plugins=ai-backend-router,ai-stream-guard
+--extra-plugins-allowed=none
+```
+
+```yaml
+spec:
+  gateway:
+    namespace: higress-system
+    externalRoute: higress-system/platform-route-glm   # 必须写 <ns>/<name>
+```
+
+几条必须知道的:
+
+- **`externalRoute` 一律写 `<namespace>/<ingressName>`**。Higress 给网关**自己 ns 内**的
+  Ingress 命名时**不带 ns 前缀**、ns 外的带 —— controller 自己做这个归一化。写错那一种
+  **匹配不到任何路由**,而 API server、Higress、本 controller **三边都没有任何报错**。
+- **缩小 `--managed-plugins` 不等于「容忍插件缺失」**。共享网关上那些插件是**存在**的,
+  走的是「存在就改」那条路:`nil` 配置会让 `upsertMatchRule` **删掉**平台给这条路由写的
+  `key-auth` / `ai-proxy` 规则,`ai-statistics` 则被无条件覆盖。所以退出的办法是**那条
+  entry 根本不进表**,不是 `tolerateMissing`。
+- **名字写错直接启动失败**。`ai-statistic`(少个 s)会被读成「不要管 ai-statistics」,
+  于是整个装机的 token 计费静默消失、任何地方都看不出来。
+- **`key-auth` 不在集合里时,`externalRoute` 变成必填**。否则这边照样建出
+  `llm-fleet-<name>`、却不给它写 allow 名单 —— 而这个网关默认**不拒绝**任何请求,
+  那就是一条**开放路由**,不是一条关闭的。
+- **`key-auth` 不在集合里时,四个 consumer 侧控制器都不启动**(`APIConsumer` reconciler、
+  `KeyAuthReconciler`、网关巡检、名字路由)。它们存在的目的就是写那一个插件,而
+  `ourGateway()` 会认领网关 ns 下任何没打标签的 `key-auth` —— 不关掉就会去接管一个
+  明确告诉它别碰的网关的 consumer 列表。这个判定**只能在启动时做**:它们在任何 fleet
+  出现之前就已经在跑了,没有哪个 CR 字段拦得住。
+- **`--extra-plugins-allowed` 决定 fleet 能碰哪些非内置插件**。`extraPlugins` 的用途是
+  「加个 controller 不认识的插件、不用改 controller」,独立网关上这个决定权归 fleet 作者
+  是对的;共享网关上射程里就包括了平台自己的 `model-router`、`model-binding`、鉴权和限流
+  插件。变的是**谁来决定**,不是「还能不能决定」—— 所以决定权挪到装机,默认 `any`(现状不变)。
+- **停流量的语义变了**:自建 Ingress 时是删掉它、网关回 404;这里只能撤自己的规则,
+  请求会打到 openresty 上没有成员路径前缀的地址 —— **502,而且仅当那条路由指向
+  openresty:8080 且没有 path rewrite 时才是 fail-closed**。彻底停是路由主人的事。
+- **一条路由只能给一个 fleet**(规则是整条替换的,两个 fleet 会每个 resync 互相覆盖决策表)。
+  撞了的话**先到的赢**,后到的那个 `GatewaySynced=False` 并在消息里点名先到者。
+- **`StreamGuardActive` condition**:断流防护到底有没有在这条路由上跑,以及没跑的原因
+  (`Active` / `PluginAbsent` / `NoDetectors` / `DisabledBySpec` / `NotManagedHere`)。
+  插件缺失原先是**静默**的 —— 从外面看,「这条路由没防护」和「有防护」长得一模一样。
+  告警规则匹配 condition,匹配不了散文。
+
 **CRD 装在 chart 的 `crds/` 目录,而 `helm upgrade` 不会更新它** —— 以后给 ModelFleet 加字段,
 升级 autoconfig 不生效,必须单独 `kubectl apply --server-side -f` 那份 CRD。
 

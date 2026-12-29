@@ -1514,6 +1514,15 @@ func (r *APIConsumerReconciler) gatewayNamespacesInUse(ctx context.Context) (map
 		}
 	}
 	for i := range fleets.Items {
+		// A fleet on a gateway-owned route does not make that gateway ours. It names the
+		// namespace only to find the plugin objects it attaches ai-backend-router rules to;
+		// claiming the namespace from that would let ourGateway() take over the consumer list
+		// of a key-auth belonging to whoever installed the gateway - which is the one thing a
+		// shared-gateway install must not do, and it would do it on the strength of a field
+		// that says nothing about ownership.
+		if fleets.Items[i].Spec.Gateway.ExternalRoute != "" {
+			continue
+		}
 		if ns := fleets.Items[i].Spec.Gateway.Namespace; ns != "" {
 			out[ns] = true
 		}
