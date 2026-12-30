@@ -178,6 +178,44 @@ type GatewaySpec struct {
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	Namespace string `json:"namespace,omitempty"`
+	// ExternalRoute: the gateway-owned route this fleet attaches its plugin rules to, as
+	// "<namespace>/<ingressName>".
+	//
+	// Set it when the Higress gateway belongs to a platform rather than to this controller.
+	// The controller then publishes no Ingress of its own - not the direct one, not the
+	// bound one - and attaches what it manages to the route named here instead.
+	//
+	// Omitted is what every deployment has today: the controller creates llm-fleet-<name>
+	// (and the bound route beside it) and owns their whole lifecycle.
+	//
+	// Always written with the namespace, even for a route in the gateway's own namespace:
+	// Higress names a route from an Ingress inside that namespace WITHOUT the prefix and from
+	// anywhere else with it, and the controller applies that rule itself. Writing the wrong
+	// one of the two matches no route at all, and neither the API server, nor Higress, nor
+	// this controller has anything to report about it - so the format is one shape, checked
+	// here, rather than a rule each caller has to know.
+	//
+	// The Ingress must exist and must say this fleet may attach to it:
+	//
+	//	metadata.annotations["routing.modelsphere.dev/allowed-fleet"]: "<namespace>/<fleet>"
+	//
+	// Without that, write access to ModelFleet in one namespace would be enough to replace the
+	// routing table of any route on the gateway. Consent belongs to the route's owner, and the
+	// annotation is on the object only they write.
+	//
+	// Accepted only on an install that does not manage key-auth. Whoever owns the route also
+	// authenticates its callers: were the allow-list ours, withdrawing it would leave the
+	// owner's still-live route with none, which on this gateway means open.
+	//
+	// ⚠ Taking this fleet offline means something different on a route somebody else owns.
+	// With its own Ingress the controller deletes it and the gateway answers 404; here all it
+	// can do is withdraw its own rules, and requests on the still-live route reach openresty
+	// without a member's path prefix - a 502, and only while the route points at openresty
+	// with no path rewrite. Stopping traffic for good is the route owner's to do.
+	// +optional
+	// +kubebuilder:validation:MaxLength=316
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
+	ExternalRoute string `json:"externalRoute,omitempty"`
 	// Service: the openresty Service every member's path lives behind ("ns/name:port",
 	// port defaults to 8080). The Ingress points here; the router plugin rewrites the path
 	// per member. Defaults to "<fleet ns>/openresty:8080".
@@ -426,6 +464,19 @@ type MemberStatus struct {
 	MaxConcurrency int32 `json:"maxConcurrency,omitempty"`
 }
 
+// AppliedExternalRoute is one gateway-owned route this fleet has written rules for.
+type AppliedExternalRoute struct {
+	// GatewayNamespace: the namespace of the WasmPlugin objects carrying the rules.
+	GatewayNamespace string `json:"gatewayNamespace"`
+	// Route: the route as those rules name it - without a namespace for an Ingress in the
+	// gateway's own namespace, "<namespace>/<name>" for any other.
+	Route string `json:"route"`
+	// Plugins: the WasmPlugins that may carry a rule of this fleet's for the route.
+	// +optional
+	// +listType=set
+	Plugins []string `json:"plugins,omitempty"`
+}
+
 // ModelFleetStatus is written only by this controller, through the status subresource.
 type ModelFleetStatus struct {
 	// ObservedGeneration: the spec generation this status reflects. Equal to
@@ -471,13 +522,32 @@ type ModelFleetStatus struct {
 	// +optional
 	// +listType=set
 	BoundConsumers []string `json:"boundConsumers,omitempty"`
-	// AppliedGatewayNamespace: the gateway namespace this fleet's rules were last written to,
-	// for the same reason appliedExtraPlugins exists. Rules are written into WasmPlugins in
+	// AppliedGatewayNamespace: the gateway namespace the rules for this fleet's own route were
+	// last written to; empty while it is on an external one, see appliedExternalRoutes. For the
+	// same reason appliedExtraPlugins exists. Rules are written into WasmPlugins in
 	// spec.gateway.namespace, and the reconciler only ever sees the namespace that is there
 	// now: change the field and the rules in the old namespace would stay bound to this
 	// fleet's Ingress reference forever, with nothing in the CR pointing at them.
 	// +optional
 	AppliedGatewayNamespace string `json:"appliedGatewayNamespace,omitempty"`
+	// AppliedBuiltinPlugins: the built-in gateway plugins the install managed when this fleet
+	// was last written, so that one it stops managing has its rule taken off this fleet's own
+	// route. Recorded because the opposite case looks the same from the gateway: a rule there in
+	// a plugin this install never managed is somebody else's.
+	// +optional
+	// +listType=set
+	AppliedBuiltinPlugins []string `json:"appliedBuiltinPlugins,omitempty"`
+	// AppliedExternalRoutes: every gateway-owned route that may carry a rule of this fleet's,
+	// and in which plugins. Written BEFORE the rules are, and trimmed only after they have
+	// been withdrawn, so it is what teardown goes by: the spec says what is wanted, which is
+	// not evidence that anything was ever written - and on a route somebody else owns,
+	// withdrawing a rule we did not write deletes theirs.
+	//
+	// Being listed here is also what holding a route means: another fleet is refused on it
+	// until the entry is gone.
+	// +optional
+	// +listType=atomic
+	AppliedExternalRoutes []AppliedExternalRoute `json:"appliedExternalRoutes,omitempty"`
 	// LastSyncTime: when this fleet's status was last written — on every pass that changed
 	// something, including the ones that failed before writing anything to the gateway, and
 	// otherwise once per resync interval as a heartbeat. It is NOT stamped on every pass:

@@ -70,6 +70,12 @@ const (
 type ModelNameReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// Plugins: the same policy ModelFleetReconciler has. Both compute the binding plan, and
+	// they have to reach the same answer.
+	Plugins PluginPolicy
+	// WithdrawOnly: this install does not manage key-auth (any more). No name route is
+	// published, and the ones it published before go as soon as they lead nowhere.
+	WithdrawOnly bool
 }
 
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch
@@ -82,12 +88,15 @@ type ModelNameReconciler struct {
 func (r *ModelNameReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	gwNS := req.Namespace
+	if r.WithdrawOnly {
+		return r.withdrawUnserved(ctx, gwNS)
+	}
 
 	// An alias needs three plugins: key-auth to guard the name route, model-binding to leave
 	// it, ai-proxy to rewrite it to the fleet's modelName. Without any of them, the plan
 	// refuses every alias (BindingPluginMissing), so there is no name route to publish - and
 	// each binding says why.
-	plan, err := bindingPlan(ctx, r.Client, gwNS)
+	plan, err := bindingPlan(ctx, r.Client, gwNS, r.Plugins)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -141,7 +150,11 @@ func (r *ModelNameReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 	}
 	// Withdraw: the route first, its rules once it is gone.
-	pending, err := r.withdrawStale(ctx, gwNS, routeNS)
+	want := map[string]bool{}
+	for name, ns := range routeNS {
+		want[nameRouteRef(gwNS, ns, name)] = true
+	}
+	pending, err := r.withdrawStale(ctx, gwNS, want)
 	if err != nil {
 		errs = append(errs, err.Error())
 	}
@@ -271,11 +284,7 @@ func (r *ModelNameReconciler) publish(ctx context.Context, gwNS, ns, class, name
 // withdrawStale takes down the name routes nobody binds any more: the Ingress first, and its
 // rules on a later pass, once the Ingress is gone. Reports whether something is still on its
 // way out, so the caller comes back soon rather than at the next resync.
-func (r *ModelNameReconciler) withdrawStale(ctx context.Context, gwNS string, routeNS map[string]string) (bool, error) {
-	want := map[string]bool{}
-	for name, ns := range routeNS {
-		want[nameRouteRef(gwNS, ns, name)] = true
-	}
+func (r *ModelNameReconciler) withdrawStale(ctx context.Context, gwNS string, want map[string]bool) (bool, error) {
 	var ings networkingv1.IngressList
 	if err := r.List(ctx, &ings, client.MatchingLabels{nameRouteLabel: "true", nameRouteGateway: gwNS}); err != nil {
 		return false, fmt.Errorf("list name routes: %w", err)
@@ -321,6 +330,54 @@ func (r *ModelNameReconciler) withdrawStale(ctx context.Context, gwNS string, ro
 		return pending, fmt.Errorf("withdraw stale name routes: %s", strings.Join(errs, "; "))
 	}
 	return pending, nil
+}
+
+// withdrawUnserved takes down the name routes left from when this install managed key-auth.
+// Nothing else would: they carry no owner reference, and would go on matching their model name
+// ahead of whatever the gateway's new owner publishes for it.
+//
+// Not while one still works. A name route leads to its fleets' bound routes, and those stay up
+// until each fleet has moved, so taking the name away first would cut its callers off early.
+func (r *ModelNameReconciler) withdrawUnserved(ctx context.Context, gwNS string) (ctrl.Result, error) {
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(wasmPluginGVK)
+	if err := r.Get(ctx, types.NamespacedName{Namespace: gwNS, Name: bindingPlugin}, obj); err != nil && !isAbsent(err) {
+		return ctrl.Result{}, err
+	}
+	rules, _, err := unstructured.NestedSlice(obj.Object, "spec", "matchRules")
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("read matchRules: %w", err)
+	}
+	serving := map[string]bool{}
+	for _, item := range rules {
+		m, _ := item.(map[string]any)
+		refs, _, _ := unstructured.NestedStringSlice(m, "ingress")
+		bindings, _, _ := unstructured.NestedStringMap(m, "config", "bindings")
+		if len(refs) != 1 || !isNameRouteRef(refs[0]) {
+			continue
+		}
+		for _, target := range bindings {
+			ns, name := splitRef(target, "")
+			fleet := &routingv1.ModelFleet{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
+			err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: boundIngressName(fleet)}, &networkingv1.Ingress{})
+			if err != nil && !isAbsent(err) {
+				return ctrl.Result{}, err
+			}
+			if err == nil {
+				serving[refs[0]] = true
+			}
+		}
+	}
+	pending, err := r.withdrawStale(ctx, gwNS, serving)
+	switch {
+	case err != nil:
+		return ctrl.Result{}, err
+	case pending:
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	case len(serving) > 0:
+		return ctrl.Result{RequeueAfter: nameRouteResync}, nil
+	}
+	return ctrl.Result{}, nil
 }
 
 // ruleRefs: the name-route Ingress refs the plugin's rules bind to.
@@ -475,6 +532,20 @@ func gatewaysOf(current, applied string) []reconcile.Request {
 }
 
 func (r *ModelNameReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.WithdrawOnly {
+		// The routes themselves are the trigger: whoever they were published for may be gone.
+		return ctrl.NewControllerManagedBy(mgr).
+			Named("modelname").
+			Watches(&networkingv1.Ingress{}, handler.EnqueueRequestsFromMapFunc(
+				func(_ context.Context, obj client.Object) []reconcile.Request {
+					gw := obj.GetLabels()[nameRouteGateway]
+					if obj.GetLabels()[nameRouteLabel] != "true" || gw == "" {
+						return nil
+					}
+					return gatewaysOf(gw, "")
+				})).
+			Complete(r)
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("modelname").
 		Watches(&routingv1.APIConsumer{}, handler.EnqueueRequestsFromMapFunc(

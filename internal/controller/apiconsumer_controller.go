@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,6 +43,9 @@ const (
 	// enough that nobody has to hand-edit a finalizer.
 	consumerRevokeDeadline = 15 * time.Minute
 
+	// notManagedHere: the Programmed=False reason of a consumer on an install without key-auth.
+	notManagedHere = "NotManagedHere"
+
 	// Records which consumer names in key-auth came from APIConsumers.
 	managedConsumersAnnotation = "routing.modelsphere.dev/managed-consumers"
 )
@@ -50,12 +55,19 @@ const (
 // gateway namespace is resolved separately (consumerGatewayNamespace), because an APIConsumer
 // has no fleet to inherit one from.
 
+// errKeysLeft: an entry this controller wrote still holds keys it cannot account for.
+var errKeysLeft = errors.New("key-auth still has credentials")
+
 type APIConsumerReconciler struct {
 	client.Client
 	// APIReader reads Secrets straight from the API server. The cached client would start an
 	// informer on every Secret in the cluster to serve a handful of reads.
 	APIReader client.Reader
 	Scheme    *runtime.Scheme
+	// RevokeOnly: this install does not manage key-auth (any more). Nothing is programmed, but
+	// an APIConsumer from when it did still carries our finalizer and a working key, and only
+	// this controller can take either away.
+	RevokeOnly bool
 }
 
 // +kubebuilder:rbac:groups=routing.modelsphere.dev,resources=apiconsumers,verbs=get;list;watch;update;patch
@@ -75,6 +87,14 @@ func (r *APIConsumerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	gwNS := consumerGatewayNamespace(&consumer)
 
+	if r.RevokeOnly && consumer.DeletionTimestamp.IsZero() {
+		// Said once per object: an earlier Programmed=True would have a rotated key look live.
+		r.setConsumerStatus(ctx, req.NamespacedName, metav1.ConditionFalse, notManagedHere,
+			"this install does not manage key-auth, so changes to this object or its Secret do not "+
+				"reach the gateway; a key programmed earlier is accepted there until this object is "+
+				"deleted or the gateway's owner removes it", 0, "", "")
+		return ctrl.Result{}, nil
+	}
 	if !consumer.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(&consumer, consumerFinalizer) {
 			// Rewrite the list without this consumer BEFORE letting the object go: the
@@ -94,7 +114,7 @@ func (r *APIConsumerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			// zero consumers over a non-empty chart-rendered list, which the empty-list
 			// guard refuses every time, reporting that a key could not be withdrawn when
 			// none was ever granted.
-			if consumer.Status.AppliedGatewayNamespace == "" {
+			if consumer.Status.AppliedGatewayNamespace == "" && !r.RevokeOnly {
 				if absent, err := r.hasNoLiveEntry(ctx, gwNS, consumerName(&consumer)); err == nil && absent {
 					log.V(1).Info("nothing to revoke: never programmed and no entry in the gateway",
 						"gateway", gwNS, "consumer", consumerName(&consumer))
@@ -105,7 +125,12 @@ func (r *APIConsumerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				}
 			}
 			for _, ns := range distinctNamespaces(gwNS, consumer.Status.AppliedGatewayNamespace) {
-				_, err := r.programGateway(ctx, ns, &consumer)
+				var err error
+				if r.RevokeOnly {
+					err = r.revokeEntry(ctx, ns, &consumer)
+				} else {
+					_, err = r.programGateway(ctx, ns, &consumer)
+				}
 				// A gateway that is GONE needs no rewrite, and neither does one whose CRD
 				// has been uninstalled: there is nothing left to revoke the key from.
 				// Anything else - a misspelled namespace, an unreadable Secret belonging to
@@ -117,6 +142,13 @@ func (r *APIConsumerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				// nobody can point at.
 				if err == nil || errors.Is(err, errGatewayAbsent) {
 					continue
+				}
+				if errors.Is(err, errKeysLeft) {
+					// No deadline: letting go would leave what may be a leaked key working with
+					// nothing pointing at it, and the message says how to end this.
+					r.setConsumerStatus(ctx, req.NamespacedName, metav1.ConditionFalse, "RevokeError",
+						fmt.Sprintf("gateway %q: %v", ns, err), 0, "", "")
+					return ctrl.Result{RequeueAfter: consumerResyncTime}, nil
 				}
 				if time.Since(consumer.DeletionTimestamp.Time) < consumerRevokeDeadline {
 					r.setConsumerStatus(ctx, req.NamespacedName, metav1.ConditionFalse, "RevokeError",
@@ -941,6 +973,148 @@ func (r *APIConsumerReconciler) writeConsumers(ctx context.Context, gwNS string,
 	})
 }
 
+// revokeEntry takes one consumer's entry out of a key-auth this install does not manage, and
+// changes nothing else there: the list is not re-rendered, re-ordered or claimed.
+//
+// Under a name key-auth records as written by this controller, or that this object's own status
+// says it was programmed under - the record goes missing when key-auth is recreated - and there
+// only the keys in its Secret: the gateway's new owner may have put one of theirs under the name.
+func (r *APIConsumerReconciler) revokeEntry(ctx context.Context, gwNS string, c *routingv1.APIConsumer) error {
+	names := map[string]bool{consumerName(c): true}
+	if c.Status.AppliedGatewayNamespace == gwNS && c.Status.ConsumerName != "" {
+		names[c.Status.ConsumerName] = true
+	}
+	var list routingv1.APIConsumerList
+	if err := r.List(ctx, &list); err != nil {
+		return fmt.Errorf("list APIConsumers: %w", err)
+	}
+	for i := range list.Items {
+		o := &list.Items[i]
+		if (o.Namespace != c.Namespace || o.Name != c.Name) && o.Status.AppliedGatewayNamespace == gwNS {
+			delete(names, o.Status.ConsumerName) // on record as another object's
+		}
+	}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(wasmPluginGVK)
+		if err := r.gatewayReader().Get(ctx, types.NamespacedName{Namespace: gwNS, Name: "key-auth"}, obj); err != nil {
+			if isAbsent(err) {
+				return errGatewayAbsent
+			}
+			return err
+		}
+		managed, err := managedConsumerNames(obj)
+		if err != nil {
+			return err
+		}
+		live, found, err := unstructured.NestedSlice(obj.Object, "spec", "defaultConfig", "consumers")
+		if err != nil {
+			return fmt.Errorf("read defaultConfig.consumers: %w", err)
+		}
+		recorded := map[string]bool{}
+		for n := range names {
+			if managed[n] {
+				recorded[n] = true
+				delete(managed, n)
+			} else if c.Status.AppliedGatewayNamespace != gwNS || n != c.Status.ConsumerName {
+				delete(names, n)
+			}
+		}
+		if len(names) == 0 {
+			return nil
+		}
+		next, rest, err := r.withoutKeysOf(ctx, c, live, names, recorded)
+		if err != nil {
+			return err
+		}
+		// Reported after what could be taken out has been: an earlier key of this consumer's may
+		// be among them, and only a person can tell it from one the owner added.
+		var left error
+		if len(rest) > 0 {
+			left = fmt.Errorf("key-auth still has credentials for %s that are not in this object's "+
+				"Secret; if an earlier key of this consumer is among them, remove it there by hand",
+				strings.Join(rest, ", "))
+			var ours []string
+			for _, n := range rest {
+				if recorded[n] {
+					ours = append(ours, n)
+					managed[n] = true
+					delete(recorded, n)
+				}
+			}
+			if len(ours) > 0 {
+				left = fmt.Errorf("%w for %s that are not in this object's Secret, under a name "+
+					"on record as this controller's. Remove those that are not the owner's from its "+
+					"defaultConfig.consumers, then take the name out of its annotation %s; this "+
+					"object is held until then", errKeysLeft, strings.Join(slices.Compact(ours), ", "),
+					managedConsumersAnnotation)
+			}
+		}
+		if sameRules(live, next) && len(recorded) == 0 {
+			return left
+		}
+		if found {
+			if err := unstructured.SetNestedSlice(obj.Object, next, "spec", "defaultConfig", "consumers"); err != nil {
+				return err
+			}
+		}
+		setManagedConsumerNames(obj, nil, managed)
+		if err := r.Update(ctx, obj, client.FieldOwner(fieldManagerName)); err != nil {
+			return err
+		}
+		return left
+	})
+}
+
+// withoutKeysOf: the live consumer list without this consumer's credentials under those names,
+// and the names that still have others.
+//
+// If its Secret is gone there is nothing to compare with: an entry on record as this
+// controller's then goes whole, since deleting the object has to revoke the key, and one that is
+// not is an error.
+func (r *APIConsumerReconciler) withoutKeysOf(ctx context.Context, c *routingv1.APIConsumer, live []any,
+	names, recorded map[string]bool) ([]any, []string, error) {
+	keys, keysErr := r.readCredentials(ctx, c)
+	mine := map[string]bool{}
+	for _, k := range keys {
+		mine[strings.TrimPrefix(k, bearerPrefixValue)] = true
+	}
+	var rest []string
+	next := make([]any, 0, len(live))
+	for _, item := range live {
+		m, _ := item.(map[string]any)
+		name, _ := m["name"].(string)
+		if !names[name] {
+			next = append(next, item)
+			continue
+		}
+		if keysErr != nil {
+			if recorded[name] && apierrors.IsNotFound(keysErr) {
+				continue
+			}
+			return nil, nil, fmt.Errorf("cannot tell which credentials of key-auth consumer %q are this "+
+				"object's: %w", name, keysErr)
+		}
+		creds, found, err := unstructured.NestedSlice(m, "credentials")
+		if err != nil || !found {
+			// Not the shape this controller writes (key-auth also takes one "credential").
+			next, rest = append(next, item), append(rest, name)
+			continue
+		}
+		left := slices.DeleteFunc(slices.Clone(creds), func(v any) bool {
+			s, _ := v.(string)
+			return mine[strings.TrimPrefix(s, bearerPrefixValue)]
+		})
+		if len(left) > 0 {
+			m = maps.Clone(m)
+			m["credentials"] = left
+			next = append(next, m)
+			rest = append(rest, name)
+		}
+	}
+	return next, rest, nil
+}
+
 // readCredentials reads every value in the consumer's Secret. All of them are accepted, which
 // is what makes a rotation possible: add the new key, let both work, remove the old one.
 func (r *APIConsumerReconciler) readCredentials(ctx context.Context, c *routingv1.APIConsumer) ([]string, error) {
@@ -1514,6 +1688,15 @@ func (r *APIConsumerReconciler) gatewayNamespacesInUse(ctx context.Context) (map
 		}
 	}
 	for i := range fleets.Items {
+		// A fleet on a gateway-owned route does not make that gateway ours. It names the
+		// namespace only to find the plugin objects it attaches ai-backend-router rules to;
+		// claiming the namespace from that would let ourGateway() take over the consumer list
+		// of a key-auth belonging to whoever installed the gateway - which is the one thing a
+		// shared-gateway install must not do, and it would do it on the strength of a field
+		// that says nothing about ownership.
+		if onExternalRoute(&fleets.Items[i]) {
+			continue
+		}
 		if ns := fleets.Items[i].Spec.Gateway.Namespace; ns != "" {
 			out[ns] = true
 		}

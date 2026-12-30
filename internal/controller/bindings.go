@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,7 +44,11 @@ func effectiveModelName(f *routingv1.ModelFleet) string {
 // under its current name. Of two objects claiming one consumer name, only the one it keeps
 // (the incumbent) is programmed - so only that one's bindings count.
 func consumerProgrammed(c *routingv1.APIConsumer) bool {
-	return meta.IsStatusConditionTrue(c.Status.Conditions, condProgrammed) &&
+	cond := meta.FindStatusCondition(c.Status.Conditions, condProgrammed)
+	// notManagedHere says changes no longer reach the gateway, not that the key was taken out.
+	// Reading it as unprogrammed would drop every live name route when an install takes key-auth
+	// back, until each consumer has been through a round.
+	return cond != nil && (cond.Status == metav1.ConditionTrue || cond.Reason == notManagedHere) &&
 		c.Status.ConsumerName == consumerName(c) &&
 		c.Status.AppliedGatewayNamespace == consumerGatewayNamespace(c)
 }
@@ -53,7 +58,7 @@ func consumerProgrammed(c *routingv1.APIConsumer) bool {
 // A cluster without the APIConsumer CRD (an autoconfig upgraded before its CRDs) has no
 // bindings, which is exactly today's behaviour - not an error that would stop every fleet
 // from publishing.
-func bindingPlan(ctx context.Context, c client.Reader, gwNS string) (sink.BindingPlan, error) {
+func bindingPlan(ctx context.Context, c client.Reader, gwNS string, plugins PluginPolicy) (sink.BindingPlan, error) {
 	var consumers routingv1.APIConsumerList
 	if err := c.List(ctx, &consumers); err != nil && !isAbsent(err) {
 		return sink.BindingPlan{}, fmt.Errorf("list APIConsumers: %w", err)
@@ -90,7 +95,11 @@ func bindingPlan(ctx context.Context, c client.Reader, gwNS string) (sink.Bindin
 		fviews = append(fviews, sink.BindingFleet{
 			Namespace: f.Namespace, Name: f.Name, ModelName: effectiveModelName(f),
 			GatewayNS: gatewayNamespace(f), Public: isPublicRoute(f),
-			NoModelMapping: f.Spec.Gateway.UpstreamAuthSecretRef == upstreamAuthNone,
+			// ai-proxy does the rewrite, so an install that does not manage it has none for any
+			// fleet, whatever the fleet's own spec says.
+			NoModelMapping: f.Spec.Gateway.UpstreamAuthSecretRef == upstreamAuthNone ||
+				!plugins.ManagesPlugin(pluginAIProxy),
+			ExternalRoute: onExternalRoute(f),
 		})
 	}
 	blocked, err := aliasesBlocked(ctx, c, gwNS)
@@ -98,6 +107,13 @@ func bindingPlan(ctx context.Context, c client.Reader, gwNS string) (sink.Bindin
 		return sink.BindingPlan{}, err
 	}
 	return sink.PlanBindings(gwNS, views, fviews, blocked), nil
+}
+
+// onExternalRoute: the fleet publishes no route of its own. The spec alone does not say so: an
+// install that manages key-auth refuses externalRoute, and a fleet that was live before the
+// field was set keeps its own route - and everything that depends on it - until it has moved.
+func onExternalRoute(f *routingv1.ModelFleet) bool {
+	return f.Spec.Gateway.ExternalRoute != "" && f.Status.AppliedGatewayNamespace == ""
 }
 
 // aliasesBlocked: empty when the gateway can serve a bound name other than a fleet's own -

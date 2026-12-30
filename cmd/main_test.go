@@ -10,6 +10,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"autoconfig/internal/controller"
 )
 
 // A cluster without Higress must not stop this binary from starting. The key-auth watch is a
@@ -124,5 +126,35 @@ func TestDiscoveryFailureLeavesTheWatchUnregistered(t *testing.T) {
 	}
 	if keyAuthWatchWanted(served) {
 		t.Fatal("the gate wants the watch after a discovery failure")
+	}
+}
+
+// The four consumer-side controllers all exist to write key-auth, so an install that does not
+// manage it has nothing for them to do - and plenty for them to break, since ourGateway()
+// claims any unlabelled key-auth in the gateway namespace. Decided at startup, because by the
+// time a fleet exists they are already running.
+func TestConsumerControllersWanted(t *testing.T) {
+	standalone, err := controller.ParsePluginPolicy("all", "any")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !consumerControllersWanted(standalone) {
+		t.Fatal("a standalone install must keep the consumer-side controllers")
+	}
+	shared, err := controller.ParsePluginPolicy("ai-backend-router,ai-stream-guard", "none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if consumerControllersWanted(shared) {
+		t.Fatal("an install that does not manage key-auth must not run them")
+	}
+	// Named explicitly, which is the in-between case: the gateway is shared but its consumer
+	// list is still ours.
+	mixed, err := controller.ParsePluginPolicy("ai-backend-router,key-auth", "none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !consumerControllersWanted(mixed) {
+		t.Fatal("key-auth named in the set must keep them")
 	}
 }

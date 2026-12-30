@@ -450,8 +450,100 @@ reconciler 和网关巡检**都被跳过**、没人写 key-auth 的 `defaultConf
 同一个机制还有一个更安静的版本:**CRD 没升级时 `spec.gateway.streamGuard` 会被 API server
 静默裁掉** —— `disabled: true` 写进去被接受、然后被忽略,防护照旧开着。这个没法在代码里兜。
 
+### 网关是别人的:`externalRoute` + `--managed-plugins`
+
+默认形态是 **autoconfig 独占整个 Higress**:它建 Ingress、写 `key-auth` 的 allow 名单、
+把上游凭证解析进 `ai-proxy`、写 `ai-statistics`、管 `model-binding` 的名字路由。
+网关归平台所有时,这些都已经有主了 —— 路由选择、调用方鉴权、上游凭证、计费全是平台的。
+
+两个旋钮,作用域不同,**不要当成一个「共享网关模式」**:
+
+| | 放哪 | 管什么 |
+|---|---|---|
+| `spec.gateway.externalRoute` | **每个 fleet** | 规则挂到哪条路由上;填了就不建任何 Ingress |
+| `--managed-plugins` | **每个装机** | 这个装机写哪些插件的规则 |
+
+挂哪条路由天生是每个 fleet 各自的事,而「谁拥有这个网关」是装机形态 —— 同一个网关上两个
+fleet 对「谁写 key-auth」给出不同答案,不是任何东西能收场的状态。
+
+```bash
+# 平台自有网关:只管分流和断流防护
+--managed-plugins=ai-backend-router,ai-stream-guard
+--extra-plugins-allowed=none
+```
+
+```yaml
+spec:
+  gateway:
+    namespace: higress-system
+    externalRoute: higress-system/platform-route-glm   # 必须写 <ns>/<name>
+```
+
+几条必须知道的:
+
+- **`externalRoute` 一律写 `<namespace>/<ingressName>`**。Higress 给网关**自己 ns 内**的
+  Ingress 命名时**不带 ns 前缀**、ns 外的带 —— controller 自己做这个归一化。写错那一种
+  **匹配不到任何路由**,而 API server、Higress、本 controller **三边都没有任何报错**。
+- **缩小 `--managed-plugins` 不等于「容忍插件缺失」**。共享网关上那些插件是**存在**的,
+  走的是「存在就改」那条路:`nil` 配置会让 `upsertMatchRule` **删掉**平台给这条路由写的
+  `key-auth` / `ai-proxy` 规则,`ai-statistics` 则被无条件覆盖。所以退出的办法是**那条
+  entry 根本不进表**,不是 `tolerateMissing`。
+- **名字写错直接启动失败**。`ai-statistic`(少个 s)会被读成「不要管 ai-statistics」,
+  于是整个装机的 token 计费静默消失、任何地方都看不出来。
+- **`key-auth` 不在集合里时,`externalRoute` 变成必填**。否则这边照样建出
+  `llm-fleet-<name>`、却不给它写 allow 名单 —— 而这个网关默认**不拒绝**任何请求,
+  那就是一条**开放路由**,不是一条关闭的。
+- **`key-auth` 不在集合里时,四个 consumer 侧控制器都不再写入**(`APIConsumer` reconciler、
+  `KeyAuthReconciler`、网关巡检、名字路由)。它们存在的目的就是写那一个插件,而
+  `ourGateway()` 会认领网关 ns 下任何没打标签的 `key-auth` —— 不关掉就会去接管一个
+  明确告诉它别碰的网关的 consumer 列表。这个判定**只能在启动时做**:它们在任何 fleet
+  出现之前就已经在跑了,没有哪个 CR 字段拦得住。
+  唯一保留的是**删除**:以前由本装机写入过的 `APIConsumer`,删除时仍会从 `key-auth` 里撤掉它
+  自己 Secret 里的 key 并放行 finalizer,列表里其他内容(包括主人加在同名下的 key)一概不动。
+  若我们写过的条目里还剩 Secret 里没有的 key(比如之后轮换掉的旧 key),对象会一直保留并报 `RevokeError`,按消息处理完才放行;
+  还在的 `APIConsumer` 会显示 `Programmed=False/NotManagedHere` —— 改它的 Secret 不再影响网关。以前发布的名字路由
+  (`llm-name-*`)在它指向的 fleet 都离开自建路由之后撤掉,之前不动,免得提前断了调用方。
+- **两个参数显式传空值会启动失败**。空值多半是模板变量没渲染出来,按默认值理解就等于给了最宽的权限。
+- **中途缩小 `--managed-plugins`** 时,本装机以前写在 fleet **自建路由**上的规则会撤一次
+  (`ai-proxy` 那条带上游 key)。依据是 `status.appliedBuiltinPlugins`;从没管过的插件不碰。
+- **`--extra-plugins-allowed` 决定 fleet 能碰哪些非内置插件**。`extraPlugins` 的用途是
+  「加个 controller 不认识的插件、不用改 controller」,独立网关上这个决定权归 fleet 作者
+  是对的;共享网关上射程里就包括了平台自己的 `model-router`、`model-binding`、鉴权和限流
+  插件。变的是**谁来决定**,不是「还能不能决定」—— 所以决定权挪到装机,默认 `any`(现状不变)。
+- **停流量的语义变了**:自建 Ingress 时是删掉它、网关回 404;这里只能撤自己的规则,
+  请求会打到 openresty 上没有成员路径前缀的地址 —— **502,而且仅当那条路由指向
+  openresty:8080 且没有 path rewrite 时才是 fail-closed**。彻底停是路由主人的事。
+- **路由主人要先同意**:目标 Ingress 必须存在,并带上
+  `routing.modelsphere.dev/allowed-fleet: "<fleet 的 ns>/<fleet 名>"`。没有这一条,任何能写
+  ModelFleet 的人都能改写网关上任意一条路由的决策表。注解**丢了**只报错、保留现有规则
+  (多半是误删),写成不合法的值也一样;注解**改成别的 fleet** 则视为移交,本 fleet 立即撤掉自己的规则,不管它的
+  spec 此刻指向哪、能不能同步成功 —— 所以两个 fleet 可以互换路由。
+- **路由上已有别人写的同插件规则时,拒绝挂载**,消息里会列出是哪些插件。规则是整条替换的,
+  覆盖了就还不回去。要么路由主人先删掉,要么 fleet 不配那个插件。例外是断流防护和
+  `ai-statistics`:主人自己有规则就用主人的,fleet 照常同步,状态里写明(`StreamGuardActive=False/OwnersRule`)。挂载之后主人又在同一插件里加了一条同路由的规则,也会报错,
+  两条都不动 —— 规则上没有作者标识,分不出哪条是谁的;要主人删掉一条才会继续。
+- **`externalRoute` 不能指向 `llm-fleet-<name>` 这个名字**,那是本 controller 给自建 Ingress 用的;
+  撞名但不是它建的 Ingress,它不会删;上面若有它写的规则,会报错并保留那些规则,
+  但不影响撤掉 fleet 在其他路由上的规则。
+- **同一个 modelName 可以挂多条外部路由**(每条一个 fleet);自建路由仍然一个 modelName 只能有一个。
+- **`key-auth` 归本装机管时,`externalRoute` 会被拒绝**。allow 名单若是我们写的,fleet 离开
+  这条路由时就得撤掉它,而路由还活着 —— 那就成了开放路由。
+- **一条路由同一时刻只属于一个 fleet**(规则是整条替换的)。前一个 fleet 的规则撤干净之前,
+  后一个会被拒绝并在消息里看到前者的名字。
+- **清理只看 `status.appliedExternalRoutes`**:写规则之前先记下网关 ns、路由和插件,撤掉之后才
+  划掉。spec 只说明想要什么,不能证明写过什么;在别人的路由上撤一条不是自己写的规则,
+  就是删别人的。
+- **迁移是先立后破**:新路由的规则全部写成功后,才拆 fleet 自己的 Ingress 和旧路由上的规则。
+- **`StreamGuardActive` condition**:断流防护到底有没有在这条路由上跑,以及没跑的原因
+  (`Active` / `ActiveFromExtraPlugins` / `PluginAbsent` / `NoDetectors` / `DisabledBySpec` /
+  `OverrideNotWritten` / `WriteFailed` / `AllMembersDisabled` / `RouteNotHeld` / `NotManagedHere`)。
+  插件缺失原先是**静默**的 —— 从外面看,「这条路由没防护」和「有防护」长得一模一样。
+  告警规则匹配 condition,匹配不了散文。
+
 **CRD 装在 chart 的 `crds/` 目录,而 `helm upgrade` 不会更新它** —— 以后给 ModelFleet 加字段,
 升级 autoconfig 不生效,必须单独 `kubectl apply --server-side -f` 那份 CRD。
+漏了这一步而装机又设了 `--managed-plugins` 时,fleet 会报 `GatewaySynced=False/CRDOutdated` 并停止同步
+(线上路由保持原配置,禁用全部成员和删除仍然有效);默认参数不受影响。
 
 端到端验证脚本(测试集群 k8s-cpu-16)见 `tools/modelfleet/e2e_cpu16.sh`(在 vllm 仓)。
 
@@ -592,11 +684,11 @@ spec:
   401,不只是那一个名字。被拒的原因照样写在 `status.models` 里。
 - **拒绝**(写在 `status.models`,`ModelsResolved=False`,被拒的绑定哪儿也不路由):fleet 不在本 ns
   (`FleetNotFound`)、在别的网关(`FleetOnAnotherGateway`)、是公开路由 `["*"]`(`FleetIsPublic`,公开路由上
-  没有经过认证的调用方可绑)、名字是另一个 fleet 的 `modelName`(`NameIsAnotherFleet`)、同一个 consumer 名被
+  没有经过认证的调用方可绑)、挂在网关自有路由上(`FleetOnExternalRoute`)、名字是另一个 fleet 的 `modelName`(`NameIsAnotherFleet`)、同一个 consumer 名被
   两个对象占用(`ConsumerNameConflict`)。下面三条只拒**别名**(不是 fleet 自己 `modelName` 的名字),绑 fleet
   自己的 `modelName` 不受影响:网关缺 `key-auth`、`model-binding` 或 `ai-proxy` 插件(`BindingPluginMissing`)、
   fleet 在网关自己的 ns 里(`FleetInGatewayNamespace`:Higress 给网关 ns 里的 Ingress 起路由名时不带 ns,
-  名字路由的 `<ns>/<name>` 规则匹配不上)、fleet 写了 `upstreamAuthSecretRef: none`(`FleetHasNoModelMapping`:
+  名字路由的 `<ns>/<name>` 规则匹配不上)、fleet 写了 `upstreamAuthSecretRef: none` 或本装机不管 `ai-proxy`(`FleetHasNoModelMapping`:
   没有 ai-proxy 规则,也就没有 `modelMapping` 把别名换成 fleet 的 `modelName`,ai-backend-router 会回 404)。另有一个只出现在 status 里的原因:绑定本身合法,但这一轮它的名字路由没能发布
   (`NameRouteNotPublished`,比如写不了 `llm-name-unresolved` Service,原因见 message),此时
   `accepted: false`;这是暂时的,下一轮会重试,allow list 不跟着它变。

@@ -141,6 +141,42 @@ spec:
                     enum:
                     - higress
                     type: string
+                  externalRoute:
+                    description: "ExternalRoute: the gateway-owned route this fleet
+                      attaches its plugin rules to, as\n\"<namespace>/<ingressName>\".\n\nSet
+                      it when the Higress gateway belongs to a platform rather than
+                      to this controller.\nThe controller then publishes no Ingress
+                      of its own - not the direct one, not the\nbound one - and attaches
+                      what it manages to the route named here instead.\n\nOmitted
+                      is what every deployment has today: the controller creates llm-fleet-<name>\n(and
+                      the bound route beside it) and owns their whole lifecycle.\n\nAlways
+                      written with the namespace, even for a route in the gateway's
+                      own namespace:\nHigress names a route from an Ingress inside
+                      that namespace WITHOUT the prefix and from\nanywhere else with
+                      it, and the controller applies that rule itself. Writing the
+                      wrong\none of the two matches no route at all, and neither the
+                      API server, nor Higress, nor\nthis controller has anything to
+                      report about it - so the format is one shape, checked\nhere,
+                      rather than a rule each caller has to know.\n\nThe Ingress must
+                      exist and must say this fleet may attach to it:\n\n\tmetadata.annotations[\"routing.modelsphere.dev/allowed-fleet\"]:
+                      \"<namespace>/<fleet>\"\n\nWithout that, write access to ModelFleet
+                      in one namespace would be enough to replace the\nrouting table
+                      of any route on the gateway. Consent belongs to the route's
+                      owner, and the\nannotation is on the object only they write.\n\nAccepted
+                      only on an install that does not manage key-auth. Whoever owns
+                      the route also\nauthenticates its callers: were the allow-list
+                      ours, withdrawing it would leave the\nowner's still-live route
+                      with none, which on this gateway means open.\n\n⚠ Taking this
+                      fleet offline means something different on a route somebody
+                      else owns.\nWith its own Ingress the controller deletes it and
+                      the gateway answers 404; here all it\ncan do is withdraw its
+                      own rules, and requests on the still-live route reach openresty\nwithout
+                      a member's path prefix - a 502, and only while the route points
+                      at openresty\nwith no path rewrite. Stopping traffic for good
+                      is the route owner's to do."
+                    maxLength: 316
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
                   externalURL:
                     description: |-
                       ExternalURL: how clients reach this gateway from outside, e.g.
@@ -464,6 +500,52 @@ spec:
             description: ModelFleetStatus is written only by this controller, through
               the status subresource.
             properties:
+              appliedBuiltinPlugins:
+                description: |-
+                  AppliedBuiltinPlugins: the built-in gateway plugins the install managed when this fleet
+                  was last written, so that one it stops managing has its rule taken off this fleet's own
+                  route. Recorded because the opposite case looks the same from the gateway: a rule there in
+                  a plugin this install never managed is somebody else's.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              appliedExternalRoutes:
+                description: |-
+                  AppliedExternalRoutes: every gateway-owned route that may carry a rule of this fleet's,
+                  and in which plugins. Written BEFORE the rules are, and trimmed only after they have
+                  been withdrawn, so it is what teardown goes by: the spec says what is wanted, which is
+                  not evidence that anything was ever written - and on a route somebody else owns,
+                  withdrawing a rule we did not write deletes theirs.
+
+                  Being listed here is also what holding a route means: another fleet is refused on it
+                  until the entry is gone.
+                items:
+                  description: AppliedExternalRoute is one gateway-owned route this
+                    fleet has written rules for.
+                  properties:
+                    gatewayNamespace:
+                      description: 'GatewayNamespace: the namespace of the WasmPlugin
+                        objects carrying the rules.'
+                      type: string
+                    plugins:
+                      description: 'Plugins: the WasmPlugins that may carry a rule
+                        of this fleet''s for the route.'
+                      items:
+                        type: string
+                      type: array
+                      x-kubernetes-list-type: set
+                    route:
+                      description: |-
+                        Route: the route as those rules name it - without a namespace for an Ingress in the
+                        gateway's own namespace, "<namespace>/<name>" for any other.
+                      type: string
+                  required:
+                  - gatewayNamespace
+                  - route
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
               appliedExtraPlugins:
                 description: |-
                   AppliedExtraPlugins: the gateway.extraPlugins keys this controller has actually written
@@ -477,8 +559,9 @@ spec:
                 x-kubernetes-list-type: set
               appliedGatewayNamespace:
                 description: |-
-                  AppliedGatewayNamespace: the gateway namespace this fleet's rules were last written to,
-                  for the same reason appliedExtraPlugins exists. Rules are written into WasmPlugins in
+                  AppliedGatewayNamespace: the gateway namespace the rules for this fleet's own route were
+                  last written to; empty while it is on an external one, see appliedExternalRoutes. For the
+                  same reason appliedExtraPlugins exists. Rules are written into WasmPlugins in
                   spec.gateway.namespace, and the reconciler only ever sees the namespace that is there
                   now: change the field and the rules in the old namespace would stay bound to this
                   fleet's Ingress reference forever, with nothing in the CR pointing at them.
