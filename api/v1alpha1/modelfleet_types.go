@@ -522,8 +522,9 @@ type ModelFleetStatus struct {
 	// +optional
 	// +listType=set
 	BoundConsumers []string `json:"boundConsumers,omitempty"`
-	// AppliedGatewayNamespace: the gateway namespace this fleet's rules were last written to,
-	// for the same reason appliedExtraPlugins exists. Rules are written into WasmPlugins in
+	// AppliedGatewayNamespace: the gateway namespace the rules for this fleet's own route were
+	// last written to; empty while it is on an external one, see appliedExternalRoutes. For the
+	// same reason appliedExtraPlugins exists. Rules are written into WasmPlugins in
 	// spec.gateway.namespace, and the reconciler only ever sees the namespace that is there
 	// now: change the field and the rules in the old namespace would stay bound to this
 	// fleet's Ingress reference forever, with nothing in the CR pointing at them.

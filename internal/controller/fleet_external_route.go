@@ -3,6 +3,8 @@ package controller
 import (
 	"cmp"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -166,7 +168,11 @@ func (r *ModelFleetReconciler) attachExternalRoute(ctx context.Context, rend *fl
 			"to annotate that Ingress with %s: %s %s", raw, allowedFleetAnnotation, fleetRef(fleet), unchanged)
 	default:
 		// releaseHandedOver has already let go of it.
-		return nil, fmt.Errorf("gateway.externalRoute %q allows ModelFleet %s, not this one", raw, allowed)
+		has := "has no rules on it"
+		if findExternalRoute(fleet, gatewayNamespace(fleet), rend.ingressRef) != nil {
+			has = "still has to withdraw its rules from it"
+		}
+		return nil, fmt.Errorf("gateway.externalRoute %q allows ModelFleet %s, not this one, which %s", raw, allowed, has)
 	}
 
 	// Held by a fleet that still has rules there. Read live for the reason Reconcile does: the
@@ -251,9 +257,10 @@ func (r *ModelFleetReconciler) claimable(ctx context.Context, rend *fleetRender)
 	return out, nil
 }
 
-// plannedPlugins: the plugins this round means to leave a rule in, sorted by name. Refused
-// passthrough entries are not among them, so they never become something teardown would "take
-// back".
+// plannedPlugins: the plugins this round means to leave a rule in, sorted by name. One it will
+// refuse to write - not allowed, or a config that does not render - is not among them unless its
+// last good rule is still there: a claim with no rule behind it is one that later takes the
+// owner's.
 func (r *ModelFleetReconciler) plannedPlugins(rend *fleetRender) []fleetPlugin {
 	extra := rend.fleet.Spec.Gateway.ExtraPlugins
 	rendered := r.renderedPlugins()
@@ -265,12 +272,12 @@ func (r *ModelFleetReconciler) plannedPlugins(rend *fleetRender) []fleetPlugin {
 		if p.bound {
 			continue // a bound route is an Ingress of ours
 		}
-		if cfg, err := p.config(rend); err != nil || cfg != nil {
+		if cfg, err := p.config(rend); (err == nil && cfg != nil) || (err != nil && holdsRule(rend, p.name)) {
 			out = append(out, p)
 		}
 	}
 	for name := range extra {
-		if r.mayPassThrough(name) {
+		if _, err := passthroughConfig(rend.fleet, name); r.mayPassThrough(name) && (err == nil || holdsRule(rend, name)) {
 			out = append(out, fleetPlugin{name: name})
 		}
 	}
@@ -531,6 +538,22 @@ func (r *ModelFleetReconciler) pluginsOnOwnRoute(fleet *routingv1.ModelFleet) []
 		return cmp.Compare(btoi(a.name == pluginKeyAuth), btoi(b.name == pluginKeyAuth))
 	})
 	return plugins
+}
+
+// passthroughConfig: one gateway.extraPlugins entry, which has to be an object.
+func passthroughConfig(fleet *routingv1.ModelFleet, name string) (map[string]any, error) {
+	var raw map[string]any
+	if err := json.Unmarshal(fleet.Spec.Gateway.ExtraPlugins[name].Raw, &raw); err != nil {
+		return nil, fmt.Errorf("config is not an object: %w", err)
+	}
+	if raw == nil {
+		// `plugin: null` unmarshals cleanly into a nil map, which downstream means "withdraw
+		// our rule" - so an emptied entry would quietly take the plugin off a live route while
+		// reporting a healthy sync. Declaring a plugin means giving it a config; removing the
+		// key is how you take it away.
+		return nil, errors.New("config is null; remove the key to withdraw the rule")
+	}
+	return raw, nil
 }
 
 // mayPassThrough: would a gateway.extraPlugins entry of this name be written?

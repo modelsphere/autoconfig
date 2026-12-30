@@ -29,10 +29,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -1278,17 +1280,9 @@ func (r *ModelFleetReconciler) applyPluginRules(ctx context.Context, rend *fleet
 				"whoever installed it", name, r.Plugins.extraAllowance()))
 			continue
 		}
-		var raw map[string]any
-		if err := json.Unmarshal(extra[name].Raw, &raw); err != nil {
-			errs = append(errs, fmt.Sprintf("%s: config is not an object: %v", name, err))
-			continue
-		}
-		if raw == nil {
-			// `plugin: null` unmarshals cleanly into a nil map, which downstream means
-			// "withdraw our rule" - so an emptied entry would quietly take the plugin off a
-			// live route while reporting a healthy sync. Declaring a plugin means giving it
-			// a config; removing the key is how you take it away.
-			errs = append(errs, fmt.Sprintf("%s: config is null; remove the key to withdraw the rule", name))
+		raw, err := passthroughConfig(rend.fleet, name)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
 			continue
 		}
 		// Not optional: the fleet asked for this config, so a plugin that is not there means
@@ -1694,6 +1688,9 @@ func (r *ModelFleetReconciler) setFleetStatus(ctx context.Context, nn types.Name
 				// Only on success: claiming a namespace whose rules were not written would
 				// make the next round withdraw from the namespace it is trying to write to.
 				st.AppliedGatewayNamespace = gwNS
+				if rend.external {
+					st.AppliedGatewayNamespace = "" // for its own route, and it has none any more
+				}
 			}
 			st.TotalCapacity = totalCapacity(st.Members)
 
@@ -1956,13 +1953,43 @@ func strPtr(s string) *string { return &s }
 func (r *ModelFleetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&routingv1.ModelFleet{}, builder.WithPredicates()).
-		Watches(&routingv1.ModelRoute{}, handler.EnqueueRequestsFromMapFunc(r.fleetsForModelRoute))
+		Watches(&routingv1.ModelRoute{}, handler.EnqueueRequestsFromMapFunc(r.fleetsForModelRoute)).
+		Watches(&routingv1.ModelFleet{}, handler.Funcs{UpdateFunc: r.wakeSuccessors})
 	if r.ConsumersServed {
 		// A consumer's bindings decide who is on each fleet route's allow list.
 		b = b.Watches(&routingv1.APIConsumer{}, handler.EnqueueRequestsFromMapFunc(r.fleetsForConsumer),
 			builder.WithPredicates(consumerBindingChanged))
 	}
 	return b.Named("modelfleet").Complete(r)
+}
+
+// wakeSuccessors enqueues the fleets waiting for an external route another one has just let go
+// of. The route is live and carries no table until its next fleet attaches.
+func (r *ModelFleetReconciler) wakeSuccessors(ctx context.Context, e event.UpdateEvent,
+	q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	before, ok1 := e.ObjectOld.(*routingv1.ModelFleet)
+	after, ok2 := e.ObjectNew.(*routingv1.ModelFleet)
+	if !ok1 || !ok2 {
+		return
+	}
+	var fleets *routingv1.ModelFleetList
+	for _, a := range before.Status.AppliedExternalRoutes {
+		if findExternalRoute(after, a.GatewayNamespace, a.Route) != nil {
+			continue
+		}
+		if fleets == nil {
+			fleets = &routingv1.ModelFleetList{}
+			if err := r.List(ctx, fleets); err != nil {
+				return // they are resynced anyway
+			}
+		}
+		for i := range fleets.Items {
+			f := &fleets.Items[i]
+			if ref, err := externalRouteRef(f); err == nil && ref == a.Route && gatewayNamespace(f) == a.GatewayNamespace {
+				q.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(f)})
+			}
+		}
+	}
 }
 
 func (r *ModelFleetReconciler) fleetsForModelRoute(ctx context.Context, obj client.Object) []reconcile.Request {

@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -956,8 +958,10 @@ func (r *APIConsumerReconciler) writeConsumers(ctx context.Context, gwNS string,
 // revokeEntry takes one consumer's entry out of a key-auth this install does not manage, and
 // changes nothing else there: the list is not re-rendered, re-ordered or claimed.
 //
-// Only a name key-auth itself records as written by this controller. Without that record - the
-// gateway's owner has since put their own key-auth in place - an entry of that name is theirs.
+// Only a name key-auth itself records as written by this controller. The record goes missing when
+// key-auth is recreated; for a consumer whose own status says it was programmed here, the keys in
+// its Secret then say which credentials under that name are its. If none are, that is reported:
+// the key may have been rotated since, or the entry may be the gateway owner's.
 func (r *APIConsumerReconciler) revokeEntry(ctx context.Context, gwNS string, c *routingv1.APIConsumer) error {
 	names := map[string]bool{consumerName(c): true}
 	if c.Status.AppliedGatewayNamespace == gwNS && c.Status.ConsumerName != "" {
@@ -986,6 +990,10 @@ func (r *APIConsumerReconciler) revokeEntry(ctx context.Context, gwNS string, c 
 		if err != nil {
 			return err
 		}
+		live, found, err := unstructured.NestedSlice(obj.Object, "spec", "defaultConfig", "consumers")
+		if err != nil {
+			return fmt.Errorf("read defaultConfig.consumers: %w", err)
+		}
 		ours := map[string]bool{}
 		for n := range names {
 			if managed[n] {
@@ -994,11 +1002,17 @@ func (r *APIConsumerReconciler) revokeEntry(ctx context.Context, gwNS string, c 
 			}
 		}
 		if len(ours) == 0 {
-			return nil
-		}
-		live, found, err := unstructured.NestedSlice(obj.Object, "spec", "defaultConfig", "consumers")
-		if err != nil {
-			return fmt.Errorf("read defaultConfig.consumers: %w", err)
+			if c.Status.AppliedGatewayNamespace != gwNS || !names[c.Status.ConsumerName] {
+				return nil
+			}
+			next, changed, err := r.withoutKeysOf(ctx, c, live)
+			if err != nil || !changed {
+				return err
+			}
+			if err := unstructured.SetNestedSlice(obj.Object, next, "spec", "defaultConfig", "consumers"); err != nil {
+				return err
+			}
+			return r.Update(ctx, obj, client.FieldOwner(fieldManagerName))
 		}
 		if found {
 			next := make([]any, 0, len(live))
@@ -1015,6 +1029,49 @@ func (r *APIConsumerReconciler) revokeEntry(ctx context.Context, gwNS string, c 
 		setManagedConsumerNames(obj, nil, managed)
 		return r.Update(ctx, obj, client.FieldOwner(fieldManagerName))
 	})
+}
+
+// withoutKeysOf: the live consumer list without this consumer's credentials under its name, and
+// whether that changed anything. No entry of that name means there is nothing to take out.
+func (r *APIConsumerReconciler) withoutKeysOf(ctx context.Context, c *routingv1.APIConsumer, live []any) ([]any, bool, error) {
+	var mine map[string]bool
+	changed := false
+	next := make([]any, 0, len(live))
+	for _, item := range live {
+		m, _ := item.(map[string]any)
+		if name, _ := m["name"].(string); name != c.Status.ConsumerName {
+			next = append(next, item)
+			continue
+		}
+		if mine == nil {
+			keys, err := r.readCredentials(ctx, c)
+			if err != nil {
+				return nil, false, fmt.Errorf("key-auth has consumer %q with no record of who wrote it, "+
+					"and this object's keys cannot be read to compare: %w", c.Status.ConsumerName, err)
+			}
+			mine = map[string]bool{}
+			for _, k := range keys {
+				mine[strings.TrimPrefix(k, bearerPrefixValue)] = true
+			}
+		}
+		creds, _, _ := unstructured.NestedSlice(m, "credentials")
+		left := slices.DeleteFunc(slices.Clone(creds), func(v any) bool {
+			s, _ := v.(string)
+			return mine[strings.TrimPrefix(s, bearerPrefixValue)]
+		})
+		if len(left) == len(creds) {
+			return nil, false, fmt.Errorf("key-auth has consumer %q with no record of who wrote it, and "+
+				"none of its credentials are in this object's Secret; if it is this consumer's, remove "+
+				"it there by hand", c.Status.ConsumerName)
+		}
+		changed = true
+		if len(left) > 0 {
+			m = maps.Clone(m)
+			m["credentials"] = left
+			next = append(next, m)
+		}
+	}
+	return next, changed, nil
 }
 
 // readCredentials reads every value in the consumer's Secret. All of them are accepted, which

@@ -267,8 +267,8 @@ func TestSpecEditDuringARoundLeavesNoOrphan(t *testing.T) {
 		return cl.SubResource(sub).Patch(ctx, o, p, opts...)
 	}})
 	reconcileFleet(t, r)
-	if got := getFleet(t, c).Status.AppliedGatewayNamespace; got != "gw-a" {
-		t.Errorf("appliedGatewayNamespace = %q, want the one this round wrote to", got)
+	if a := getFleet(t, c).Status.AppliedExternalRoutes; len(a) != 1 || a[0].GatewayNamespace != "gw-a" {
+		t.Errorf("appliedExternalRoutes = %+v, want what this round wrote to", a)
 	}
 	reconcileFleet(t, r)
 	if !edited {
@@ -279,6 +279,28 @@ func TestSpecEditDuringARoundLeavesNoOrphan(t *testing.T) {
 	}
 	wantRules(t, c, "gw-b", "ai-backend-router", "route", 0)
 	wantRules(t, c, "gw-b", "ai-backend-router", "gw-a/route", 1)
+}
+
+func TestSpecEditDuringARoundRecordsTheGatewayWrittenTo(t *testing.T) {
+	f := fleetFixture()
+	r, c := newFleetReconciler(t, readyRoutes(f, wasmPlugin("ai-backend-router"),
+		keyAuthPlugin(map[string]string{"ops": "sk-ops"}), wasmPlugin("ai-proxy"))...)
+	edited := false
+	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{Create: func(ctx context.Context,
+		w client.WithWatch, o client.Object, opts ...client.CreateOption) error {
+		if !edited {
+			edited = true
+			live := getFleet(t, c)
+			live.Spec.Gateway.Namespace = "gw-b"
+			update(t, c, live)
+		}
+		return w.Create(ctx, o, opts...)
+	}})
+	reconcileFleet(t, r)
+	if got := getFleet(t, c); !edited || got.Status.AppliedGatewayNamespace != gw {
+		t.Errorf("edited = %v, appliedGatewayNamespace = %q, want the one this round wrote to: %+v",
+			edited, got.Status.AppliedGatewayNamespace, got.Status.Conditions)
+	}
 }
 
 func TestOneModelOnTwoExternalRoutes(t *testing.T) {
@@ -320,6 +342,9 @@ func TestRevokeOnlyTakesOutOneConsumer(t *testing.T) {
 			}
 			_ = unstructured.SetNestedSlice(ka.Object, list, "spec", "defaultConfig", "consumers")
 			a, b := apiConsumer("tenant-a"), apiConsumer("tenant-b")
+			if name != "ours" {
+				a.Status = routingv1.APIConsumerStatus{} // never programmed
+			}
 			controllerutil.AddFinalizer(a, consumerFinalizer)
 			r, c := newConsumerReconciler(t, a, b, ka)
 			r.RevokeOnly = true

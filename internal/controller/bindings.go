@@ -108,8 +108,7 @@ func bindingPlan(ctx context.Context, c client.Reader, gwNS string, plugins Plug
 // install that manages key-auth refuses externalRoute, and a fleet that was live before the
 // field was set keeps its own route - and everything that depends on it - until it has moved.
 func onExternalRoute(f *routingv1.ModelFleet) bool {
-	stillOnItsOwn := f.Status.AppliedGatewayNamespace != "" && len(f.Status.AppliedExternalRoutes) == 0
-	return f.Spec.Gateway.ExternalRoute != "" && !stillOnItsOwn
+	return f.Spec.Gateway.ExternalRoute != "" && f.Status.AppliedGatewayNamespace == ""
 }
 
 // aliasesBlocked: empty when the gateway can serve a bound name other than a fleet's own -

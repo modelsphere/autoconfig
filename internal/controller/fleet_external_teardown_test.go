@@ -2,15 +2,22 @@ package controller
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	routingv1 "autoconfig/api/v1alpha1"
 )
@@ -271,4 +278,139 @@ func TestTeardownDoesNotTrustTheCacheAboutItsIngress(t *testing.T) {
 		t.Error("the Ingress is still live")
 	}
 	wantRules(t, c, gw, "key-auth", ownRef, 1) // not before the Ingress is confirmed gone
+}
+
+// What was refused was never written, so a rule that turns up there later is the owner's.
+func TestUnwrittenPluginsAreNotClaimed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		plugin string
+		edit   func(*routingv1.ModelFleet)
+		fix    func(*routingv1.ModelFleet)
+	}{
+		"table does not render": {"ai-backend-router",
+			func(f *routingv1.ModelFleet) { f.Spec.Members[0].Backend.ModelRouteRef = "not-there-yet" },
+			func(f *routingv1.ModelFleet) { f.Spec.Members[0].Backend.ModelRouteRef = "glm-53-h100" }},
+		"null passthrough": {"ai-token-ratelimit",
+			func(f *routingv1.ModelFleet) { withExtra(f, "ai-token-ratelimit", "null") },
+			func(f *routingv1.ModelFleet) { withExtra(f, "ai-token-ratelimit", `{"a":1}`) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := sharedGatewayFleet(extRoute)
+			f.Spec.DefaultMember = f.Spec.Members[0].Name
+			tc.edit(f)
+			r, c := sharedGatewayReconciler(t, readyRoutes(f, wasmPlugin("ai-backend-router"),
+				wasmPlugin("ai-token-ratelimit"), streamGuardPlugin())...)
+			r.Plugins, _ = ParsePluginPolicy("ai-backend-router,ai-stream-guard", "ai-token-ratelimit")
+			reconcileFleet(t, r)
+			for _, a := range getFleet(t, c).Status.AppliedExternalRoutes {
+				for _, p := range a.Plugins {
+					if p == tc.plugin {
+						t.Errorf("%s claimed without a rule", p)
+					}
+				}
+			}
+			p := wasmPlugin(tc.plugin)
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(p), p); err != nil {
+				t.Fatal(err)
+			}
+			p.Object["spec"].(map[string]any)["matchRules"] = []any{routeRule(extRef)}
+			update(t, c, p)
+			fixed := getFleet(t, c)
+			tc.fix(fixed)
+			update(t, c, fixed)
+			reconcileFleet(t, r)
+			wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "ExternalRouteError", "did not write in "+tc.plugin)
+			if err := c.Delete(context.Background(), getFleet(t, c)); err != nil {
+				t.Fatal(err)
+			}
+			reconcileFleet(t, r)
+			wantRules(t, c, gw, tc.plugin, extRef, 1)
+		})
+	}
+}
+
+// Offline on somebody's route is not the same as being on one's own.
+func TestOfflineExternalFleetClaimsNoGateway(t *testing.T) {
+	f := disableAll(fleetFixture())
+	f.Spec.Gateway.ExternalRoute, f.Spec.Gateway.Namespace = extRoute, gw
+	r, c := newFleetReconciler(t, readyRoutes(f, wasmPlugin("ai-backend-router"))...)
+	reconcileFleet(t, r)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionTrue, "AllMembersDisabled", "")
+	if !onExternalRoute(getFleet(t, c)) {
+		t.Error("counted as publishing its own route")
+	}
+}
+
+// The successor of a route is woken by the release, not by its own resync.
+func TestReleaseWakesTheWaitingFleet(t *testing.T) {
+	before, waiting, other := sharedGatewayFleet(extRoute), sharedGatewayFleet(extRoute), sharedGatewayFleet("team-b/x")
+	waiting.Name, other.Name = "next", "elsewhere"
+	before.Spec.Gateway.ExternalRoute = "team-b/y"
+	before.Status.AppliedExternalRoutes = applied(gw, extRef, "ai-backend-router")
+	r, _ := newFleetReconciler(t, before, waiting, other)
+	woken := func(after *routingv1.ModelFleet) []string {
+		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+		defer q.ShutDown()
+		r.wakeSuccessors(context.Background(), event.UpdateEvent{ObjectOld: before, ObjectNew: after}, q)
+		var out []string
+		for q.Len() > 0 {
+			req, _ := q.Get()
+			out = append(out, req.Name)
+		}
+		return out
+	}
+	if got := woken(before.DeepCopy()); len(got) != 0 {
+		t.Errorf("woken with nothing released: %v", got)
+	}
+	after := before.DeepCopy()
+	after.Status.AppliedExternalRoutes = nil
+	if got := woken(after); len(got) != 1 || got[0] != "next" {
+		t.Errorf("woken = %v, want [next]", got)
+	}
+}
+
+// key-auth recreated without our record: the consumer's own status and Secret decide.
+func TestRevokeWithoutTheRecord(t *testing.T) {
+	for name, tc := range map[string]struct {
+		live []any
+		want []any // credentials left under the name; nil means no entry
+		held bool
+	}{
+		"its key":             {[]any{"Bearer sk-tenant-a"}, nil, false},
+		"its key and another": {[]any{"Bearer sk-tenant-a", "Bearer owner"}, []any{"Bearer owner"}, false},
+		"not its key":         {[]any{"Bearer owner"}, []any{"Bearer owner"}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ka := wasmPlugin("key-auth")
+			_ = unstructured.SetNestedSlice(ka.Object, []any{map[string]any{"name": "tenant-a", "credentials": tc.live}},
+				"spec", "defaultConfig", "consumers")
+			a := apiConsumer("tenant-a")
+			a.Status.AppliedGatewayNamespace, a.Status.ConsumerName = gw, "tenant-a"
+			controllerutil.AddFinalizer(a, consumerFinalizer)
+			sec := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: a.Namespace, Name: a.Spec.CredentialsSecretRef},
+				Data: map[string][]byte{"k": []byte("sk-tenant-a")}}
+			r, c := newConsumerReconciler(t, a, ka, sec)
+			r.RevokeOnly = true
+			if err := c.Delete(context.Background(), a); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(a)}); err != nil {
+				t.Fatal(err)
+			}
+			if held := c.Get(context.Background(), client.ObjectKeyFromObject(a), a) == nil; held != tc.held {
+				t.Errorf("object held = %v, want %v", held, tc.held)
+			}
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(ka), ka); err != nil {
+				t.Fatal(err)
+			}
+			live, _, _ := unstructured.NestedSlice(ka.Object, "spec", "defaultConfig", "consumers")
+			var left []any
+			for _, item := range live {
+				left = item.(map[string]any)["credentials"].([]any)
+			}
+			if !reflect.DeepEqual(left, tc.want) {
+				t.Errorf("credentials left = %v, want %v", left, tc.want)
+			}
+		})
+	}
 }
