@@ -6,6 +6,9 @@ import (
 	"slices"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -17,7 +20,10 @@ import (
 // for which broken["<namespace>/<name>"] is set fails.
 func threeGateways(t *testing.T, f *routingv1.ModelFleet) (*ModelFleetReconciler, client.Client, map[string]bool) {
 	t.Helper()
-	objs := []client.Object{f}
+	f.Spec.Gateway.UpstreamAuthSecretRef = "openresty-keys:gateway" // so that ai-proxy gets a rule
+	objs := []client.Object{f, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: f.Namespace, Name: "openresty-keys"},
+		Data:       map[string][]byte{"gateway": []byte("sk-upstream")}}}
 	for _, ns := range []string{"gw-a", "gw-b", "gw-c"} {
 		objs = append(objs, wasmPluginIn(ns, "ai-backend-router"), wasmPluginIn(ns, "ai-proxy"),
 			keyAuthPluginIn(ns, map[string]string{"ops": "sk-ops"}))
@@ -90,10 +96,14 @@ func halfWayToB(t *testing.T) (*ModelFleetReconciler, client.Client, map[string]
 	moveTo(t, c, "gw-b")
 	reconcileFleet(t, r)
 	wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "PluginError", "key-auth")
-	if len(getPluginIn(t, c, "gw-b", "ai-backend-router")) == 0 {
-		t.Fatal("precondition: nothing was written to gw-b")
+	if len(getPluginIn(t, c, "gw-b", "ai-proxy")) == 0 {
+		t.Fatal("precondition: the upstream key was not written to gw-b")
 	}
-	wantRecorded(t, c, "gw-b")
+	// Still served by the rules in gw-a, key-auth's above all.
+	if len(getPluginIn(t, c, "gw-a", "key-auth")) == 0 {
+		t.Error("the live route has no key-auth rule in either namespace")
+	}
+	wantRecorded(t, c, "gw-a", "gw-b")
 	return r, c, broken
 }
 
@@ -140,7 +150,7 @@ func TestFailedWithdrawalKeepsTheNamespaceOnRecord(t *testing.T) {
 	for _, ns := range []string{"gw-b", "gw-c"} {
 		moveTo(t, c, ns)
 		reconcileFleet(t, r)
-		wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "PluginError", "gw-a")
+		wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "WithdrawError", "gw-a")
 		wantRecorded(t, c, "gw-a", ns)
 	}
 	delete(broken, "gw-a/ai-backend-router")
@@ -219,5 +229,71 @@ func TestFailingMoveDoesNotRewriteTheRecord(t *testing.T) {
 	reconcileFleet(t, r)
 	if after := getFleet(t, c).ResourceVersion; after != before {
 		t.Errorf("the fleet was written again (%s -> %s) by a round that changed nothing", before, after)
+	}
+}
+
+// A namespace that cannot be cleaned up does not keep a new fleet offline.
+func TestStuckOldNamespaceDoesNotBlockTheIngress(t *testing.T) {
+	r, c, broken := threeGateways(t, fleetIn("gw-a"))
+	broken["gw-a/key-auth"] = true
+	reconcileFleet(t, r) // never synced
+	wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "PluginError", "key-auth")
+	broken["gw-a/ai-backend-router"] = true
+	moveTo(t, c, "gw-b")
+	reconcileFleet(t, r)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "WithdrawError", "gw-a")
+	f := getFleet(t, c)
+	var ing networkingv1.Ingress
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: f.Namespace, Name: ingressName(f)}, &ing); err != nil {
+		t.Errorf("the fleet is not published: %v", err)
+	}
+	wantRecorded(t, c, "gw-a", "gw-b")
+}
+
+// A passthrough plugin dropped from the spec in the same edit as the move, which then takes more
+// than one round: its rule in the old namespace is still found.
+func TestExtraPluginRemovedDuringAMoveIsWithdrawnFromTheOldNamespace(t *testing.T) {
+	f := fleetIn("gw-a")
+	f.Spec.Gateway.ExtraPlugins = map[string]apiextensionsv1.JSON{"my-plugin": {Raw: []byte(`{"a":1}`)}}
+	r, c, broken := threeGateways(t, f)
+	for _, ns := range []string{"gw-a", "gw-b"} {
+		if err := c.Create(context.Background(), wasmPluginIn(ns, "my-plugin")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcileFleet(t, r)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionTrue, "Synced", "")
+	broken["gw-b/key-auth"] = true
+	f = getFleet(t, c)
+	f.Spec.Gateway.Namespace, f.Spec.Gateway.ExtraPlugins = "gw-b", nil
+	update(t, c, f)
+	reconcileFleet(t, r)
+	reconcileFleet(t, r)
+	delete(broken, "gw-b/key-auth")
+	reconcileFleet(t, r)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionTrue, "Synced", "")
+	if n := len(getPluginIn(t, c, "gw-a", "my-plugin")); n != 0 {
+		t.Errorf("gw-a/my-plugin still has %d rule(s)", n)
+	}
+	if got := getFleet(t, c).Status.AppliedExtraPlugins; len(got) != 0 {
+		t.Errorf("appliedExtraPlugins = %v after a completed move", got)
+	}
+}
+
+// The same for a built-in plugin this install stops managing half way through a move.
+func TestUnmanagedPluginIsWithdrawnFromTheOldNamespaceAfterAFailedMove(t *testing.T) {
+	r, c, broken := halfWayToB(t)
+	r.Plugins, _ = ParsePluginPolicy("ai-backend-router,key-auth", "any")
+	f := getFleet(t, c)
+	f.Spec.Gateway.UpstreamAuthSecretRef = ""
+	update(t, c, f)
+	reconcileFleet(t, r)
+	reconcileFleet(t, r)
+	delete(broken, "gw-b/key-auth")
+	reconcileFleet(t, r)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionTrue, "Synced", "")
+	wantNothingIn(t, c, "gw-a")
+	if n := len(getPluginIn(t, c, "gw-b", "ai-proxy")); n != 0 {
+		t.Errorf("gw-b/ai-proxy still has %d rule(s)", n)
 	}
 }

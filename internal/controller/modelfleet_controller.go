@@ -418,7 +418,15 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	//
 	// A match rule naming an Ingress that does not exist yet is inert, so this order has no
 	// window of its own.
-	if err := r.applyPluginRules(ctx, rend); err != nil {
+	err = r.applyPluginRules(ctx, rend)
+	extras, dropped := rend.appliedExtras, rend.droppedBuiltins
+	if !rend.external && len(oldGatewayNamespaces(&fleet)) > 0 {
+		// What was taken off in this namespace may still be in an old one: until those have
+		// been withdrawn too, status has to go on naming it.
+		rend.appliedExtras = unionSorted(extras, fleet.Status.AppliedExtraPlugins)
+		rend.droppedBuiltins = nil
+	}
+	if err != nil {
 		r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionFalse, "PluginError", err.Error()+released)
 		return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
 	}
@@ -452,6 +460,13 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			_, wanted := fleet.Spec.Gateway.ExtraPlugins[name]
 			return !wanted
 		})
+	} else {
+		if err := r.withdrawFromOldGatewayNamespaces(ctx, &fleet); err != nil {
+			r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionFalse,
+				"WithdrawError", fmt.Sprintf("serving from gateway namespace %q, but %v", gatewayNamespace(&fleet), err))
+			return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
+		}
+		rend.appliedExtras, rend.droppedBuiltins = extras, dropped
 	}
 	if err := r.releaseExternalRoutes(ctx, &fleet, attached); err != nil {
 		r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionFalse,
@@ -1183,13 +1198,6 @@ func (r *ModelFleetReconciler) applyPluginRules(ctx context.Context, rend *fleet
 	// Rules deliberately not written because the plugin's own config could not support them.
 	// Reported, not fatal - see the handling in the loop below.
 	var skipped []string
-	if !rend.external { // an external route's old locations are released from status instead
-		if err := r.withdrawFromOldGatewayNamespaces(ctx, rend.fleet); err != nil {
-			// Not fatal: the new namespace still gets its rules, and the stale ones are retried
-			// every resync. Reported, because a rule nobody can see is the thing to avoid.
-			errs = append(errs, err.Error())
-		}
-	}
 	if !rend.external {
 		if err := r.withdrawUnmanaged(ctx, rend); err != nil {
 			errs = append(errs, err.Error())

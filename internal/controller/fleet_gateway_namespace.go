@@ -78,16 +78,30 @@ func (r *ModelFleetReconciler) saveGatewayNamespaces(ctx context.Context, fleet 
 	return nil
 }
 
+// oldGatewayNamespaces: the recorded namespaces other than the one the spec names now.
+func oldGatewayNamespaces(fleet *routingv1.ModelFleet) []string {
+	return slices.DeleteFunc(recordedNamespaces(fleet), func(ns string) bool {
+		return ns == gatewayNamespace(fleet)
+	})
+}
+
+func unionSorted(a, b []string) []string {
+	out := slices.Concat(a, b)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // withdrawFromOldGatewayNamespaces takes this fleet's rules out of every gateway namespace it
 // has written to except the one it uses now. The spec only ever says where it is now, so
 // without this the old rules stay bound to this fleet's Ingress reference for good - ai-proxy's
 // with the upstream key in it.
+//
+// Only once the current namespace has all of its rules. The Ingress is live throughout, and
+// taking the old key-auth rule away before the new one is in leaves it open for as long as the
+// new one cannot be written.
 func (r *ModelFleetReconciler) withdrawFromOldGatewayNamespaces(ctx context.Context, fleet *routingv1.ModelFleet) error {
-	old := slices.DeleteFunc(recordedNamespaces(fleet), func(ns string) bool {
-		return ns == gatewayNamespace(fleet)
-	})
-	if err := r.withdrawOwnRulesIn(ctx, fleet, old); err != nil {
-		return fmt.Errorf("withdraw rules from the previous gateway namespace: %w", err)
+	if err := r.withdrawOwnRulesIn(ctx, fleet, oldGatewayNamespaces(fleet)); err != nil {
+		return fmt.Errorf("the rules in a previous gateway namespace could not be withdrawn: %w", err)
 	}
 	return nil
 }
