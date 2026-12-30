@@ -380,11 +380,11 @@ func TestRevokeTakesOutOnlyItsOwnKeys(t *testing.T) {
 		held               bool
 	}{
 		"its key":                          {false, false, []any{key}, nil, false},
-		"its key and another":              {false, false, []any{key, owner}, []any{owner}, false},
+		"its key and another":              {false, false, []any{key, owner}, []any{owner}, true},
 		"not its key":                      {false, false, []any{owner}, []any{owner}, true},
 		"no secret":                        {false, true, []any{key}, []any{key}, true},
 		"recorded: its key":                {true, false, []any{key}, nil, false},
-		"recorded: the owner added one":    {true, false, []any{key, owner}, []any{owner}, false},
+		"recorded: the owner added one":    {true, false, []any{key, owner}, []any{owner}, true},
 		"recorded: the owner replaced it":  {true, false, []any{owner}, []any{owner}, true},
 		"recorded: no secret to look into": {true, true, []any{key}, nil, false},
 	} {
@@ -477,4 +477,93 @@ func TestStuckDeletionSaysWhy(t *testing.T) {
 		t.Error("teardown finished with two rules nobody can tell apart")
 	}
 	wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "WithdrawError", "has to remove the other")
+}
+
+// Two entries of one name: ours goes, wherever it is in the list.
+func TestRevokeLooksAtEveryEntryOfTheName(t *testing.T) {
+	ka := wasmPlugin("key-auth")
+	ka.SetAnnotations(map[string]string{managedConsumersAnnotation: "tenant-a"})
+	_ = unstructured.SetNestedSlice(ka.Object, []any{
+		map[string]any{"name": "tenant-a", "credentials": []any{"Bearer owner"}},
+		map[string]any{"name": "tenant-a", "credentials": []any{"Bearer sk-tenant-a"}},
+	}, "spec", "defaultConfig", "consumers")
+	a := apiConsumer("tenant-a")
+	controllerutil.AddFinalizer(a, consumerFinalizer)
+	r, c := newConsumerReconciler(t, a, ka, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: a.Namespace,
+		Name: a.Spec.CredentialsSecretRef}, Data: map[string][]byte{"k": []byte("sk-tenant-a")}})
+	r.RevokeOnly = true
+	if err := c.Delete(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(a)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(ka), ka); err != nil {
+		t.Fatal(err)
+	}
+	live, _, _ := unstructured.NestedSlice(ka.Object, "spec", "defaultConfig", "consumers")
+	want := []any{map[string]any{"name": "tenant-a", "credentials": []any{"Bearer owner"}}}
+	if !reflect.DeepEqual(live, want) {
+		t.Errorf("consumers = %v, want %v", live, want)
+	}
+	if m, _ := managedConsumerNames(ka); !m["tenant-a"] {
+		t.Error("the record is gone while credentials are left to look at")
+	}
+}
+
+// oldCRD: an API server whose ModelFleet schema has no status.appliedBuiltinPlugins. It counts the
+// status writes.
+func oldCRD(r *ModelFleetReconciler, c client.Client, writes *int) {
+	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, o client.Object, p client.Patch,
+			opts ...client.SubResourcePatchOption) error {
+			if f, ok := o.(*routingv1.ModelFleet); ok && len(f.Status.AppliedBuiltinPlugins) > 0 {
+				f.Status.AppliedBuiltinPlugins = nil
+				return nil
+			}
+			return cl.SubResource(sub).Patch(ctx, o, p, opts...)
+		},
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, o client.Object,
+			opts ...client.SubResourceUpdateOption) error {
+			if f, ok := o.(*routingv1.ModelFleet); ok {
+				f.Status.AppliedBuiltinPlugins = nil
+				*writes++
+			}
+			return cl.SubResource(sub).Update(ctx, o, opts...)
+		},
+	})
+}
+
+func TestOldCRDDoesNotRewriteStatusEveryRound(t *testing.T) {
+	r, c := newFleetReconciler(t, readyRoutes(fleetFixture(), wasmPlugin("ai-backend-router"),
+		keyAuthPlugin(map[string]string{"ops": "sk-ops"}), wasmPlugin("ai-proxy"))...)
+	writes := 0
+	oldCRD(r, c, &writes)
+	reconcileFleet(t, r)
+	reconcileFleet(t, r)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionTrue, "Synced", "")
+	settled := writes
+	reconcileFleet(t, r)
+	reconcileFleet(t, r)
+	if writes != settled {
+		t.Errorf("%d status writes in two rounds that changed nothing", writes-settled)
+	}
+}
+
+func TestOldCRDLeavesTheOwnersRules(t *testing.T) {
+	f := fleetFixture()
+	f.Spec.Gateway.UpstreamAuthSecretRef = ""
+	f.Status.AppliedGatewayNamespace = gw
+	r, c := newFleetReconciler(t, readyRoutes(f, wasmPlugin("ai-backend-router"),
+		keyAuthPlugin(map[string]string{"ops": "sk-ops"}), wasmPlugin("ai-proxy", routeRule(ownRef)))...)
+	r.Plugins, _ = ParsePluginPolicy("ai-backend-router,key-auth", "none")
+	writes := 0
+	oldCRD(r, c, &writes)
+	reconcileFleet(t, r)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "CRDOutdated", "apply --server-side")
+	wantRules(t, c, gw, "ai-proxy", ownRef, 1)
+	update(t, c, disableAll(getFleet(t, c)))
+	reconcileFleet(t, r)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionTrue, "AllMembersDisabled", "")
+	wantRules(t, c, gw, "ai-proxy", ownRef, 1)
 }

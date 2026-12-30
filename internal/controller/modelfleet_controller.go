@@ -246,6 +246,22 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	recorded, err := r.ensureBuiltinRecord(ctx, &fleet)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !recorded && len(r.Plugins.builtins()) < len(fleetPlugins()) {
+		log.Error(nil, "the ModelFleet CRD in this cluster is older than this controller: rules in "+
+			"plugins it no longer manages cannot be told from the gateway owner's, and are left")
+		if fleet.DeletionTimestamp.IsZero() && !allMembersDisabled(&fleet) {
+			r.setFleetStatus(ctx, req.NamespacedName, nil, condGatewaySynced, metav1.ConditionFalse,
+				"CRDOutdated", "this install sets --managed-plugins, which needs the ModelFleet CRD "+
+					"of this version, and helm upgrade does not update CRDs: apply it with kubectl "+
+					"apply --server-side (nothing was written; a live route keeps its last configuration)")
+			return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
+		}
+	}
+
 	if !fleet.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(&fleet, fleetFinalizer) {
 			// Teardown is the mirror of creation: the route goes first, the rules after.

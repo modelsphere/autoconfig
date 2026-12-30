@@ -384,7 +384,7 @@ func offlineRender(fleet *routingv1.ModelFleet) *fleetRender {
 func (r *ModelFleetReconciler) withdrawUnmanaged(ctx context.Context, rend *fleetRender) error {
 	var errs []string
 	for _, p := range fleetPlugins() {
-		if r.Plugins.ManagesPlugin(p.name) || !slices.Contains(recordedBuiltins(&rend.fleet.Status), p.name) {
+		if r.Plugins.ManagesPlugin(p.name) || !slices.Contains(rend.fleet.Status.AppliedBuiltinPlugins, p.name) {
 			continue
 		}
 		if err := r.upsertMatchRule(ctx, rend, p, nil); err != nil && !isAbsent(err) {
@@ -399,22 +399,41 @@ func (r *ModelFleetReconciler) withdrawUnmanaged(ctx context.Context, rend *flee
 	return nil
 }
 
-// recordedBuiltins: the built-in plugins that may carry a rule of this fleet's. A fleet that was
-// reconciled before the field existed was reconciled by a controller that managed all of them, and
-// may have written some without ever completing a sync.
-func recordedBuiltins(st *routingv1.ModelFleetStatus) []string {
-	if len(st.AppliedBuiltinPlugins) == 0 && (st.AppliedGatewayNamespace != "" || len(st.Conditions) > 0) {
-		return knownNames()
+// ensureBuiltinRecord fills in status.appliedBuiltinPlugins for a fleet reconciled before the
+// field existed - by a controller that managed all of them, and may have written some without
+// ever completing a sync - and reports whether the record is there.
+//
+// It is not when the CRD in the cluster predates the field: `helm upgrade` does not touch crds/,
+// and the API server drops what the schema does not have. Taking the missing record for an old
+// fleet would then withdraw the gateway owner's rules again on every round.
+func (r *ModelFleetReconciler) ensureBuiltinRecord(ctx context.Context, fleet *routingv1.ModelFleet) (bool, error) {
+	if !lacksBuiltinRecord(&fleet.Status) {
+		return true, nil
 	}
-	return st.AppliedBuiltinPlugins
+	saved := fleet.DeepCopy()
+	saved.Status.AppliedBuiltinPlugins = knownNames()
+	if err := r.Status().Patch(ctx, saved, client.MergeFrom(fleet)); err != nil {
+		return false, fmt.Errorf("record the plugins an earlier version managed: %w", err)
+	}
+	fleet.Status.AppliedBuiltinPlugins = saved.Status.AppliedBuiltinPlugins
+	fleet.ResourceVersion = saved.ResourceVersion
+	return len(saved.Status.AppliedBuiltinPlugins) > 0, nil
+}
+
+// lacksBuiltinRecord: reconciled before, with no record of what that round managed.
+func lacksBuiltinRecord(st *routingv1.ModelFleetStatus) bool {
+	return len(st.AppliedBuiltinPlugins) == 0 && (st.AppliedGatewayNamespace != "" || len(st.Conditions) > 0)
 }
 
 // appliedBuiltins: the record after this round. A failed round may have written some rules, so it
 // adds what is managed and drops only what it is known to have withdrawn.
 func (r *ModelFleetReconciler) appliedBuiltins(st *routingv1.ModelFleetStatus, rend *fleetRender, synced bool) []string {
+	if lacksBuiltinRecord(st) {
+		return nil // the CRD does not store it; setting it would look like a change every round
+	}
 	var out []string
 	if !synced {
-		out = slices.DeleteFunc(slices.Clone(recordedBuiltins(st)), func(name string) bool {
+		out = slices.DeleteFunc(slices.Clone(st.AppliedBuiltinPlugins), func(name string) bool {
 			return rend != nil && slices.Contains(rend.droppedBuiltins, name)
 		})
 	}
@@ -519,7 +538,7 @@ func coversOthers(item any, rend *fleetRender) bool {
 func (r *ModelFleetReconciler) pluginsOnOwnRoute(fleet *routingv1.ModelFleet) []fleetPlugin {
 	var plugins []fleetPlugin
 	seen := map[string]bool{}
-	recorded := recordedBuiltins(&fleet.Status)
+	recorded := fleet.Status.AppliedBuiltinPlugins
 	for _, p := range fleetPlugins() {
 		if r.Plugins.ManagesPlugin(p.name) || slices.Contains(recorded, p.name) {
 			plugins, seen[p.name] = append(plugins, p), true

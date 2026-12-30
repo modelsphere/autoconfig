@@ -541,6 +541,8 @@ spec:
 
 **CRD 装在 chart 的 `crds/` 目录,而 `helm upgrade` 不会更新它** —— 以后给 ModelFleet 加字段,
 升级 autoconfig 不生效,必须单独 `kubectl apply --server-side -f` 那份 CRD。
+漏了这一步而装机又设了 `--managed-plugins` 时,fleet 会报 `GatewaySynced=False/CRDOutdated` 并停止同步
+(线上路由保持原配置,禁用全部成员和删除仍然有效);默认参数不受影响。
 
 端到端验证脚本(测试集群 k8s-cpu-16)见 `tools/modelfleet/e2e_cpu16.sh`(在 vllm 仓)。
 
