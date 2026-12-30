@@ -67,8 +67,8 @@ func guardWith(rules ...any) *unstructured.Unstructured {
 	return g
 }
 
-// A rule the owner already has on the route is refused, not replaced - and so still there after
-// the fleet is gone. Without detectors the controller withdraws rather than writes, which must
+// The owner's guard rule is left alone, and so still there after the fleet is gone; the fleet
+// does without its own and is served. Without detectors the controller withdraws rather than writes, which must
 // not reach it either.
 func TestOwnersExistingRuleSurvives(t *testing.T) {
 	for name, guard := range map[string]*unstructured.Unstructured{
@@ -79,8 +79,9 @@ func TestOwnersExistingRuleSurvives(t *testing.T) {
 			r, c := sharedGatewayReconciler(t, readyRoutes(sharedGatewayFleet(extRoute),
 				wasmPlugin("ai-backend-router"), guard)...)
 			reconcileFleet(t, r)
-			wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "ExternalRouteError", "did not write in ai-stream-guard")
-			wantRules(t, c, gw, "ai-backend-router", extRef, 0)
+			wantCond(t, c, condGatewaySynced, metav1.ConditionTrue, "Synced", "not written: ai-stream-guard")
+			wantCond(t, c, condStreamGuard, metav1.ConditionFalse, "OwnersRule", "")
+			wantRules(t, c, gw, "ai-backend-router", extRef, 1)
 
 			if err := c.Delete(context.Background(), getFleet(t, c)); err != nil {
 				t.Fatal(err)

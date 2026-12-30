@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,7 +44,11 @@ func effectiveModelName(f *routingv1.ModelFleet) string {
 // under its current name. Of two objects claiming one consumer name, only the one it keeps
 // (the incumbent) is programmed - so only that one's bindings count.
 func consumerProgrammed(c *routingv1.APIConsumer) bool {
-	return meta.IsStatusConditionTrue(c.Status.Conditions, condProgrammed) &&
+	cond := meta.FindStatusCondition(c.Status.Conditions, condProgrammed)
+	// notManagedHere says changes no longer reach the gateway, not that the key was taken out.
+	// Reading it as unprogrammed would drop every live name route when an install takes key-auth
+	// back, until each consumer has been through a round.
+	return cond != nil && (cond.Status == metav1.ConditionTrue || cond.Reason == notManagedHere) &&
 		c.Status.ConsumerName == consumerName(c) &&
 		c.Status.AppliedGatewayNamespace == consumerGatewayNamespace(c)
 }

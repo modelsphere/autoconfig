@@ -227,7 +227,9 @@ func (r *ModelFleetReconciler) attachExternalRoute(ctx context.Context, rend *fl
 // One that is not installed, or whose own config cannot carry a rule, is left out: nothing will
 // be written there, and a claim with no rule behind it is one that later deletes the owner's.
 // One where the route ALREADY has a rule this fleet has no record of is refused. Rules are
-// replaced whole, so writing ours would destroy it, and leaving would not bring it back.
+// replaced whole, so writing ours would destroy it, and leaving would not bring it back. Unless
+// the route works without ours: this runs every round, and refusing then would keep a drained
+// member's traffic coming over a guard the owner added later.
 func (r *ModelFleetReconciler) claimable(ctx context.Context, rend *fleetRender) ([]string, error) {
 	var out, taken []string
 	for _, p := range r.plannedPlugins(rend) {
@@ -245,7 +247,14 @@ func (r *ModelFleetReconciler) claimable(ctx context.Context, rend *fleetRender)
 				return nil, fmt.Errorf("read plugin %s: matchRules: %w", p.name, err)
 			}
 			if slices.ContainsFunc(rules, func(item any) bool { return ruleBindsTo(item, rend.ingressRef) }) {
-				taken = append(taken, p.name)
+				if p.yields {
+					if rend.ownersRule == nil {
+						rend.ownersRule = map[string]bool{}
+					}
+					rend.ownersRule[p.name] = true
+				} else {
+					taken = append(taken, p.name)
+				}
 				continue
 			}
 		}
@@ -256,8 +265,8 @@ func (r *ModelFleetReconciler) claimable(ctx context.Context, rend *fleetRender)
 	}
 	if len(taken) > 0 {
 		return nil, fmt.Errorf("the route already has a rule this fleet did not write in %s; its "+
-			"owner has to remove it first, or this fleet has to stop configuring that plugin "+
-			"(for %s, gateway.streamGuard.disabled)", strings.Join(taken, ", "), pluginStreamGuard)
+			"owner has to remove it first, or this fleet has to stop configuring that plugin",
+			strings.Join(taken, ", "))
 	}
 	return out, nil
 }

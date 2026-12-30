@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -632,4 +633,77 @@ func TestOldCRDStopsANewFleetBeforeItWrites(t *testing.T) {
 	reconcileFleet(t, r)
 	wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "CRDOutdated", "")
 	wantRules(t, c, gw, "ai-backend-router", extRef, 0)
+}
+
+// A guard rule the owner adds under a synced fleet must not stop its table from following the spec.
+func TestOwnersLaterGuardDoesNotFreezeTheTable(t *testing.T) {
+	r, c := sharedGatewayReconciler(t, readyRoutes(sharedGatewayFleet(extRoute), wasmPlugin("ai-backend-router"))...)
+	reconcileFleet(t, r)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionTrue, "Synced", "")
+	if err := c.Create(context.Background(), guardWith(routeRule(extRef))); err != nil {
+		t.Fatal(err)
+	}
+	table := func() any {
+		p := wasmPlugin("ai-backend-router")
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(p), p); err != nil {
+			t.Fatal(err)
+		}
+		rules, _, _ := unstructured.NestedSlice(p.Object, "spec", "matchRules")
+		return rules
+	}
+	before, f := table(), getFleet(t, c)
+	f.Spec.Members[0].Disabled = true
+	update(t, c, f)
+	reconcileFleet(t, r)
+	if reflect.DeepEqual(before, table()) {
+		t.Error("a drained member is still in the table")
+	}
+	wantRules(t, c, gw, "ai-stream-guard", extRef, 1)
+}
+
+// Past the deadline, too: the key left behind may be the leaked one.
+func TestLeftoverKeysHoldTheConsumer(t *testing.T) {
+	for name, tc := range map[string]struct{ recorded, held bool }{
+		"on record as ours":  {true, true},
+		"no longer recorded": {false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ka := wasmPlugin("key-auth")
+			if tc.recorded {
+				ka.SetAnnotations(map[string]string{managedConsumersAnnotation: "tenant-a"})
+			}
+			_ = unstructured.SetNestedSlice(ka.Object, []any{map[string]any{"name": "tenant-a",
+				"credentials": []any{"Bearer rotated-out"}}}, "spec", "defaultConfig", "consumers")
+			a := apiConsumer("tenant-a")
+			controllerutil.AddFinalizer(a, consumerFinalizer)
+			a.DeletionTimestamp = &metav1.Time{Time: time.Now().Add(-2 * consumerRevokeDeadline)}
+			r, c := newConsumerReconciler(t, a, ka, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: a.Namespace,
+				Name: a.Spec.CredentialsSecretRef}, Data: map[string][]byte{"k": []byte("sk-tenant-a")}})
+			r.RevokeOnly = true
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(a)}); err != nil {
+				t.Fatal(err)
+			}
+			if held := c.Get(context.Background(), client.ObjectKeyFromObject(a), a) == nil; held != tc.held {
+				t.Errorf("held = %v, want %v", held, tc.held)
+			}
+		})
+	}
+}
+
+// Taking key-auth back finds the consumers as the narrowed install left them: still accepted.
+func TestNarrowedConsumerKeepsItsBindings(t *testing.T) {
+	a := apiConsumer("tenant-a")
+	r, c := newConsumerReconciler(t, a, wasmPlugin("key-auth"))
+	r.RevokeOnly = true
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(a)}); err != nil {
+		t.Fatal(err)
+	}
+	a.Status = consumerStatus(t, c, "tenant-a")
+	if !consumerProgrammed(a) {
+		t.Error("a consumer whose key is still accepted counts as never programmed")
+	}
+	a.Status.ConsumerName = ""
+	if consumerProgrammed(a) {
+		t.Error("one that never was counts as programmed")
+	}
 }

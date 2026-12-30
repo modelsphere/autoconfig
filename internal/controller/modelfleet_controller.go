@@ -101,6 +101,9 @@ type fleetPlugin struct {
 	// not use. The exceptions are per-plugin and depend on what the fleet actually asked
 	// for, so this is a decision rather than a constant.
 	tolerateMissing func(*fleetRender) bool
+	// yields: on an external route whose owner already has a rule in this plugin, leave theirs
+	// and carry on. For the plugins the route works without; the others refuse the route.
+	yields bool
 	// overridable: may a fleet replace this plugin's config wholesale through
 	// gateway.extraPlugins?
 	//
@@ -210,6 +213,8 @@ type fleetRender struct {
 	// could not support them. Surfaced on the fleet, because the alternative to writing them
 	// was silence about a protection that is not running.
 	skippedPlugins []string
+	// ownersRule: the plugins left to a rule the external route's owner has there.
+	ownersRule map[string]bool
 	// gatewayNS: which gateway namespace to write to. Empty means the one the spec names;
 	// it is set explicitly only when withdrawing rules from a namespace the spec no longer
 	// points at.
@@ -1106,6 +1111,7 @@ func fleetPlugins() []fleetPlugin {
 		// Without a rule here the model simply has no token accounting: its absence costs
 		// metrics and nothing else, so it is always tolerated.
 		name:            "ai-statistics",
+		yields:          true,
 		tolerateMissing: func(*fleetRender) bool { return true },
 		// Nothing here depends on state the fleet's author cannot see, so a fleet that wants
 		// different accounting attributes may simply say so.
@@ -1116,7 +1122,8 @@ func fleetPlugins() []fleetPlugin {
 		// said otherwise, which is why this is a plugin of its own rather than something each
 		// fleet passes through extraPlugins - a protection somebody has to remember to switch
 		// on is missing from the next fleet built by copying an older one.
-		name: "ai-stream-guard",
+		name:   "ai-stream-guard",
+		yields: true,
 		// Its absence costs the guard and nothing else: no 401, no route down, no missing
 		// metrics. A cluster whose gateway chart predates this plugin must not stop
 		// publishing fleets over it.
@@ -1221,6 +1228,14 @@ func (r *ModelFleetReconciler) applyPluginRules(ctx context.Context, rend *fleet
 		// stale CRD let them into extraPlugins, or passing one through would stop the real
 		// table, allow-list or credential from being programmed at all.
 		if _, overridden := extra[p.name]; overridden && !rendered[p.name] {
+			continue
+		}
+		if rend.ownersRule[p.name] {
+			msg := p.name + ": the route's owner has a rule of their own on it, which is left in place"
+			skipped = append(skipped, msg)
+			if p.name == pluginStreamGuard {
+				rend.noteGuard(false, "OwnersRule", msg+"; whether it guards this route is up to them")
+			}
 			continue
 		}
 		cfg, err := p.config(rend)

@@ -43,6 +43,9 @@ const (
 	// enough that nobody has to hand-edit a finalizer.
 	consumerRevokeDeadline = 15 * time.Minute
 
+	// notManagedHere: the Programmed=False reason of a consumer on an install without key-auth.
+	notManagedHere = "NotManagedHere"
+
 	// Records which consumer names in key-auth came from APIConsumers.
 	managedConsumersAnnotation = "routing.modelsphere.dev/managed-consumers"
 )
@@ -51,6 +54,9 @@ const (
 // shares them deliberately — a second definition is a second thing to keep in step. The
 // gateway namespace is resolved separately (consumerGatewayNamespace), because an APIConsumer
 // has no fleet to inherit one from.
+
+// errKeysLeft: an entry this controller wrote still holds keys it cannot account for.
+var errKeysLeft = errors.New("key-auth still has credentials")
 
 type APIConsumerReconciler struct {
 	client.Client
@@ -83,7 +89,7 @@ func (r *APIConsumerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	if r.RevokeOnly && consumer.DeletionTimestamp.IsZero() {
 		// Said once per object: an earlier Programmed=True would have a rotated key look live.
-		r.setConsumerStatus(ctx, req.NamespacedName, metav1.ConditionFalse, "NotManagedHere",
+		r.setConsumerStatus(ctx, req.NamespacedName, metav1.ConditionFalse, notManagedHere,
 			"this install does not manage key-auth, so changes to this object or its Secret do not "+
 				"reach the gateway; a key programmed earlier is accepted there until this object is "+
 				"deleted or the gateway's owner removes it", 0, "", "")
@@ -136,6 +142,13 @@ func (r *APIConsumerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				// nobody can point at.
 				if err == nil || errors.Is(err, errGatewayAbsent) {
 					continue
+				}
+				if errors.Is(err, errKeysLeft) {
+					// No deadline: letting go would leave what may be a leaked key working with
+					// nothing pointing at it, and the message says how to end this.
+					r.setConsumerStatus(ctx, req.NamespacedName, metav1.ConditionFalse, "RevokeError",
+						fmt.Sprintf("gateway %q: %v", ns, err), 0, "", "")
+					return ctrl.Result{RequeueAfter: consumerResyncTime}, nil
 				}
 				if time.Since(consumer.DeletionTimestamp.Time) < consumerRevokeDeadline {
 					r.setConsumerStatus(ctx, req.NamespacedName, metav1.ConditionFalse, "RevokeError",
@@ -1021,11 +1034,20 @@ func (r *APIConsumerReconciler) revokeEntry(ctx context.Context, gwNS string, c 
 			left = fmt.Errorf("key-auth still has credentials for %s that are not in this object's "+
 				"Secret; if an earlier key of this consumer is among them, remove it there by hand",
 				strings.Join(rest, ", "))
+			var ours []string
 			for _, n := range rest {
 				if recorded[n] {
+					ours = append(ours, n)
 					managed[n] = true
 					delete(recorded, n)
 				}
+			}
+			if len(ours) > 0 {
+				left = fmt.Errorf("%w for %s that are not in this object's Secret, under a name "+
+					"on record as this controller's. Remove those that are not the owner's from its "+
+					"defaultConfig.consumers, then take the name out of its annotation %s; this "+
+					"object is held until then", errKeysLeft, strings.Join(slices.Compact(ours), ", "),
+					managedConsumersAnnotation)
 			}
 		}
 		if sameRules(live, next) && len(recorded) == 0 {
