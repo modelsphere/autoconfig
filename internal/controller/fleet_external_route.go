@@ -557,7 +557,7 @@ func coversOthers(item any, rend *fleetRender) bool {
 // has stopped managing, ai-proxy's with the upstream credential above all, must not stay - and
 // the passthrough ones. A rule there in any other plugin is the gateway owner's.
 //
-// key-auth last, so that if the Ingress is ever still live when this runs, the rule keeping it
+// key-auth last - withdrawOwnRulesIn relies on it - so that if the Ingress is ever still live when this runs, the rule keeping it
 // closed is the last to go.
 func (r *ModelFleetReconciler) pluginsOnOwnRoute(fleet *routingv1.ModelFleet) []fleetPlugin {
 	var plugins []fleetPlugin
@@ -610,7 +610,7 @@ func (r *ModelFleetReconciler) mayPassThrough(name string) bool {
 
 // hasRulesOn: is any rule that could be ours bound to this one of the fleet's Ingress names?
 func (r *ModelFleetReconciler) hasRulesOn(ctx context.Context, fleet *routingv1.ModelFleet, ref string) (bool, error) {
-	for _, ns := range distinctNamespaces(gatewayNamespace(fleet), fleet.Status.AppliedGatewayNamespace) {
+	for _, ns := range ownRouteNamespaces(fleet) {
 		for _, p := range r.pluginsOnOwnRoute(fleet) {
 			obj := &unstructured.Unstructured{}
 			obj.SetGroupVersionKind(wasmPluginGVK)
@@ -637,28 +637,4 @@ func btoi(b bool) int {
 		return 1
 	}
 	return 0
-}
-
-// withdrawOwnRoute takes this fleet's rules off the Ingresses it publishes itself, in the
-// gateway namespace it uses now and the one it last synced to. Those Ingresses must be gone.
-func (r *ModelFleetReconciler) withdrawOwnRoute(ctx context.Context, fleet *routingv1.ModelFleet) error {
-	namespaces := []string{gatewayNamespace(fleet)}
-	if old := fleet.Status.AppliedGatewayNamespace; old != "" && old != namespaces[0] {
-		namespaces = append(namespaces, old)
-	}
-	var errs []string
-	for _, ns := range namespaces {
-		own := &fleetRender{fleet: fleet, gatewayNS: ns,
-			ingressRef:      fleet.Namespace + "/" + ingressName(fleet),
-			boundIngressRef: fleet.Namespace + "/" + boundIngressName(fleet)}
-		for _, p := range r.pluginsOnOwnRoute(fleet) {
-			if err := r.upsertMatchRule(ctx, own, p, nil); err != nil && !isAbsent(err) {
-				errs = append(errs, fmt.Sprintf("%s in %s: %v", p.name, ns, err))
-			}
-		}
-	}
-	if len(errs) > 0 {
-		return fmt.Errorf("withdraw rules from this fleet's own route: %s", strings.Join(errs, "; "))
-	}
-	return nil
 }

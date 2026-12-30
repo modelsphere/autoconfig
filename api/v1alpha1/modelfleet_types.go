@@ -530,6 +530,14 @@ type ModelFleetStatus struct {
 	// fleet's Ingress reference forever, with nothing in the CR pointing at them.
 	// +optional
 	AppliedGatewayNamespace string `json:"appliedGatewayNamespace,omitempty"`
+	// AppliedGatewayNamespaces: every gateway namespace that may hold a rule for this fleet's
+	// own route. A namespace is added BEFORE the first rule is written there and removed only
+	// after all of them have been withdrawn, so one that a failed round only partly wrote to is
+	// still cleaned up. appliedGatewayNamespace cannot say that: it is the last one a sync
+	// completed in.
+	// +optional
+	// +listType=set
+	AppliedGatewayNamespaces []string `json:"appliedGatewayNamespaces,omitempty"`
 	// AppliedBuiltinPlugins: the built-in gateway plugins the install managed when this fleet
 	// was last written, so that one it stops managing has its rule taken off this fleet's own
 	// route. Recorded because the opposite case looks the same from the gateway: a rule there in
