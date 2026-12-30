@@ -283,12 +283,10 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	// A route whose owner has named another fleet is let go of before anything else: that fleet
 	// waits for it, and two fleets trading routes would otherwise wait for each other forever.
-	released, err := r.releaseHandedOver(ctx, &fleet)
-	if err != nil {
-		r.setFleetStatus(ctx, req.NamespacedName, nil, condGatewaySynced, metav1.ConditionFalse,
-			"WithdrawError", err.Error())
-		return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
-	}
+	//
+	// Failing to is reported, not returned on: it must not freeze the route the fleet is on now,
+	// least of all the kill switch below. The release at the end of the round tries again.
+	released := r.releaseHandedOver(ctx, &fleet)
 
 	// Before the spec is judged: taking a model offline has to work on a fleet whose spec this
 	// install refuses, or whose Secret has gone.
@@ -381,11 +379,11 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// A match rule naming an Ingress that does not exist yet is inert, so this order has no
 	// window of its own.
 	if err := r.applyPluginRules(ctx, rend); err != nil {
-		r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionFalse, "PluginError", err.Error())
+		r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionFalse, "PluginError", err.Error()+released)
 		return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
 	}
 	if err := r.applyIngress(ctx, rend); err != nil {
-		r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionFalse, "IngressError", err.Error())
+		r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionFalse, "IngressError", err.Error()+released)
 		return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
 	}
 
@@ -1457,6 +1455,20 @@ func (r *ModelFleetReconciler) upsertMatchRule(ctx context.Context, rend *fleetR
 			return fmt.Errorf("read matchRules: %w", err)
 		}
 		identity, ingresses := ruleTarget(rend, p)
+		if rend.external {
+			// This fleet writes one. A second was added by the route's owner since, and nothing
+			// in a rule says which is which, so neither is touched.
+			n := 0
+			for _, item := range rules {
+				if ruleBindsTo(item, identity) && !coversOthers(item, rend) {
+					n++
+				}
+			}
+			if n > 1 {
+				return fmt.Errorf("the gateway has %d rules for %q and this fleet wrote one of them; "+
+					"the route's owner has to remove the other", n, identity)
+			}
+		}
 		var mine map[string]any
 		if cfg != nil {
 			mine = map[string]any{
@@ -1569,7 +1581,9 @@ func (r *ModelFleetReconciler) deleteIngress(ctx context.Context, fleet *routing
 func (r *ModelFleetReconciler) deleteIngressNamed(ctx context.Context, fleet *routingv1.ModelFleet, name string) (bool, error) {
 	nn := types.NamespacedName{Namespace: fleet.Namespace, Name: name}
 	var ing networkingv1.Ingress
-	if err := r.Get(ctx, nn, &ing); err != nil {
+	// Live: a cache that has not seen last round's create yet would call it gone, and its key-auth
+	// rule would be withdrawn from under it.
+	if err := r.reader().Get(ctx, nn, &ing); err != nil {
 		if isAbsent(err) {
 			return true, nil
 		}
@@ -1658,6 +1672,9 @@ func (r *ModelFleetReconciler) setFleetStatus(ctx context.Context, nn types.Name
 			// the new split is live while nothing was written and the table is frozen.
 			st.ObservedGeneration = gen
 		}
+		// In every round, before any condition is set: conditions without this record are how a
+		// fleet from an older version is recognised.
+		st.AppliedBuiltinPlugins = r.appliedBuiltins(st, syncStatus == metav1.ConditionTrue)
 		if rend != nil {
 			st.ModelName = rend.modelName
 			st.DefaultMember = rend.defaultMember
@@ -1673,7 +1690,6 @@ func (r *ModelFleetReconciler) setFleetStatus(ctx context.Context, nn types.Name
 			st.MemberCount = int32(len(st.Members))
 			st.AppliedExtraPlugins = rend.appliedExtras
 			st.BoundConsumers = rend.boundConsumers
-			st.AppliedBuiltinPlugins = r.appliedBuiltins(st, syncStatus == metav1.ConditionTrue)
 			if syncStatus == metav1.ConditionTrue {
 				// Only on success: claiming a namespace whose rules were not written would
 				// make the next round withdraw from the namespace it is trying to write to.

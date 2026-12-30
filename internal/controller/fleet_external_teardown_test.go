@@ -5,10 +5,12 @@ import (
 	"testing"
 
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	routingv1 "autoconfig/api/v1alpha1"
 )
@@ -165,4 +167,108 @@ func TestNameRoutesAreWithdrawnOnceUnserved(t *testing.T) {
 	for _, plugin := range []string{"key-auth", bindingPlugin} {
 		wantRules(t, c, gw, plugin, nameRouteRef(gwNS, routeNS, "qwen"), 0)
 	}
+}
+
+// brokenRules: a plugin whose rules cannot be read, so nothing can be withdrawn from it.
+func brokenRules(name string) client.Object {
+	p := wasmPlugin(name)
+	p.Object["spec"].(map[string]any)["matchRules"] = "not a list"
+	return p
+}
+
+// A handed-over route that cannot be cleaned up does not freeze the one the fleet is on now.
+func TestFailedHandoverReleaseDoesNotFreezeTheFleet(t *testing.T) {
+	const old = "team-b/old"
+	for name, offline := range map[string]bool{"sync": false, "kill switch": true} {
+		t.Run(name, func(t *testing.T) {
+			f := sharedGatewayFleet(extRoute)
+			if offline {
+				f = disableAll(f)
+			}
+			f.Status.AppliedExternalRoutes = append(applied(gw, old, "ai-token-ratelimit"),
+				applied(gw, extRef, "ai-backend-router")...)
+			r, c := sharedGatewayReconciler(t, readyRoutes(f, platformIngress(old, "team-b/other"),
+				wasmPlugin("ai-backend-router", routeRule(extRef)), streamGuardPlugin(),
+				brokenRules("ai-token-ratelimit"))...)
+			reconcileFleet(t, r)
+			wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "WithdrawError", old)
+			if offline {
+				wantRules(t, c, gw, "ai-backend-router", extRef, 0)
+				return
+			}
+			for _, item := range getPluginIn(t, c, gw, "ai-backend-router") {
+				if cfg, _ := item.(map[string]any)["config"].(map[string]any); len(cfg) < 2 {
+					t.Errorf("the current route was not synced: %v", item)
+				}
+			}
+		})
+	}
+}
+
+// A fleet that never completed a sync before the record existed may still have left rules.
+func TestNeverSyncedOldFleetIsCleanedUp(t *testing.T) {
+	f := deleting(fleetFixture())
+	setCond(&f.Status, condGatewaySynced, metav1.ConditionFalse, "PluginError", "from an older version", 1)
+	r, c := sharedGatewayReconciler(t, f, wasmPlugin("ai-proxy", routeRule(ownRef)), wasmPlugin("ai-backend-router"))
+	reconcileFleet(t, r)
+	wantRules(t, c, gw, "ai-proxy", ownRef, 0)
+}
+
+// ...while one this version has only ever failed on claims nothing it does not manage.
+func TestFailingNewFleetClaimsOnlyManagedPlugins(t *testing.T) {
+	f := sharedGatewayFleet(extRoute)
+	f.Spec.Gateway.Service = "llm-route/x:80" // refused before anything renders
+	r, c := sharedGatewayReconciler(t, readyRoutes(f, wasmPlugin("ai-backend-router"), streamGuardPlugin(),
+		wasmPlugin("ai-proxy", routeRule(ownRef)))...)
+	reconcileFleet(t, r)
+	reconcileFleet(t, r)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "ResolveError", "")
+	fleet := disableAll(getFleet(t, c))
+	update(t, c, fleet)
+	reconcileFleet(t, r)
+	wantRules(t, c, gw, "ai-proxy", ownRef, 1)
+}
+
+// A rule the owner adds next to ours is theirs, whether we are staying or leaving.
+func TestSecondRuleOnTheRouteIsNotDropped(t *testing.T) {
+	r, c := sharedGatewayReconciler(t, readyRoutes(sharedGatewayFleet(extRoute),
+		wasmPlugin("ai-backend-router"), streamGuardPlugin())...)
+	reconcileFleet(t, r)
+	p := streamGuardPlugin()
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(p), p); err != nil {
+		t.Fatal(err)
+	}
+	spec := p.Object["spec"].(map[string]any)
+	spec["matchRules"] = append(spec["matchRules"].([]any), routeRule(extRef))
+	update(t, c, p)
+	reconcileFleet(t, r)
+	wantRules(t, c, gw, "ai-stream-guard", extRef, 2)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "PluginError", "has to remove the other")
+	update(t, c, disableAll(getFleet(t, c)))
+	reconcileFleet(t, r)
+	wantRules(t, c, gw, "ai-stream-guard", extRef, 2)
+	wantRules(t, c, gw, "ai-backend-router", extRef, 0)
+}
+
+// The Ingress created last round may not be in the cache yet.
+func TestTeardownDoesNotTrustTheCacheAboutItsIngress(t *testing.T) {
+	f := deleting(fleetFixture())
+	r, c := newFleetReconciler(t, f, ownIngress(), keyAuthPlugin(nil, routeRule(ownRef)))
+	r.APIReader = c
+	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context,
+		w client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*networkingv1.Ingress); ok {
+			return apierrors.NewNotFound(networkingv1.Resource("ingresses"), key.Name)
+		}
+		return w.Get(ctx, key, obj, opts...)
+	}})
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: "llm-route", Name: "glm-5.3"}}); err != nil {
+		t.Fatal(err)
+	}
+	err := c.Get(context.Background(), client.ObjectKeyFromObject(ownIngress()), &networkingv1.Ingress{})
+	if err == nil {
+		t.Error("the Ingress is still live")
+	}
+	wantRules(t, c, gw, "key-auth", ownRef, 1) // not before the Ingress is confirmed gone
 }

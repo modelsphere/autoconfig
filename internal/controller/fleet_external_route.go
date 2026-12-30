@@ -166,8 +166,7 @@ func (r *ModelFleetReconciler) attachExternalRoute(ctx context.Context, rend *fl
 			"to annotate that Ingress with %s: %s %s", raw, allowedFleetAnnotation, fleetRef(fleet), unchanged)
 	default:
 		// releaseHandedOver has already let go of it.
-		return nil, fmt.Errorf("gateway.externalRoute %q allows ModelFleet %s, not this one, so "+
-			"this fleet has no rules on it", raw, allowed)
+		return nil, fmt.Errorf("gateway.externalRoute %q allows ModelFleet %s, not this one", raw, allowed)
 	}
 
 	// Held by a fleet that still has rules there. Read live for the reason Reconcile does: the
@@ -294,10 +293,11 @@ func (r *ModelFleetReconciler) releaseExternalRoutes(ctx context.Context, fleet 
 // fleet, wherever the spec points. Naming somebody else is a decision; a missing annotation or
 // Ingress is not, and leaves the rules in place.
 //
-// The note says what was released, for whatever this round goes on to report.
-func (r *ModelFleetReconciler) releaseHandedOver(ctx context.Context, fleet *routingv1.ModelFleet) (string, error) {
+// The note says what became of them, for whatever this round goes on to report.
+func (r *ModelFleetReconciler) releaseHandedOver(ctx context.Context, fleet *routingv1.ModelFleet) string {
 	handed := map[string]bool{}
 	var names []string
+	note := ""
 	for _, a := range fleet.Status.AppliedExternalRoutes {
 		ns, name, ok := strings.Cut(a.Route, "/")
 		if !ok {
@@ -305,10 +305,10 @@ func (r *ModelFleetReconciler) releaseHandedOver(ctx context.Context, fleet *rou
 		}
 		var ing networkingv1.Ingress
 		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &ing); err != nil {
-			if isAbsent(err) {
-				continue
+			if !isAbsent(err) {
+				note += fmt.Sprintf("; could not see who external route %s/%s allows: %v", ns, name, err)
 			}
-			return "", fmt.Errorf("see who external route %s/%s allows: %w", ns, name, err)
+			continue
 		}
 		if allowed := strings.TrimSpace(ing.Annotations[allowedFleetAnnotation]); allowed != "" && allowed != fleetRef(fleet) {
 			handed[a.GatewayNamespace+"\x00"+a.Route] = true
@@ -316,12 +316,17 @@ func (r *ModelFleetReconciler) releaseHandedOver(ctx context.Context, fleet *rou
 		}
 	}
 	if len(handed) == 0 {
-		return "", nil
+		return note
 	}
-	return "; this fleet's rules on " + strings.Join(names, ", ") + " were withdrawn first, because " +
-			"its owner now allows another fleet", r.releaseWhere(ctx, fleet, func(a routingv1.AppliedExternalRoute, _ string) bool {
-			return handed[a.GatewayNamespace+"\x00"+a.Route]
-		})
+	err := r.releaseWhere(ctx, fleet, func(a routingv1.AppliedExternalRoute, _ string) bool {
+		return handed[a.GatewayNamespace+"\x00"+a.Route]
+	})
+	if err != nil {
+		return note + fmt.Sprintf("; the owner of %s now allows another fleet, but this fleet's rules "+
+			"there could not all be withdrawn: %v", strings.Join(names, ", "), err)
+	}
+	return note + "; this fleet's rules on " + strings.Join(names, ", ") + " were withdrawn first, " +
+		"because its owner now allows another fleet"
 }
 
 // servedNowhere: the fleet has rules on no external route and publishes none of its own.
@@ -385,10 +390,11 @@ func (r *ModelFleetReconciler) withdrawUnmanaged(ctx context.Context, rend *flee
 	return nil
 }
 
-// recordedBuiltins: the built-in plugins that may carry a rule of this fleet's. A fleet synced
-// before the field existed was synced by a controller that always managed all of them.
+// recordedBuiltins: the built-in plugins that may carry a rule of this fleet's. A fleet that was
+// reconciled before the field existed was reconciled by a controller that managed all of them, and
+// may have written some without ever completing a sync.
 func recordedBuiltins(st *routingv1.ModelFleetStatus) []string {
-	if len(st.AppliedBuiltinPlugins) == 0 && st.AppliedGatewayNamespace != "" {
+	if len(st.AppliedBuiltinPlugins) == 0 && (st.AppliedGatewayNamespace != "" || len(st.Conditions) > 0) {
 		return knownNames()
 	}
 	return st.AppliedBuiltinPlugins
