@@ -297,3 +297,21 @@ func TestUnmanagedPluginIsWithdrawnFromTheOldNamespaceAfterAFailedMove(t *testin
 		t.Errorf("gw-b/ai-proxy still has %d rule(s)", n)
 	}
 }
+
+// The Ingress stays live through a move, so the old gateway keeps its key-auth rule for as long
+// as it has any other: ai-proxy's would lend the upstream key to anybody.
+func TestOldNamespaceKeepsKeyAuthUntilTheRestIsOut(t *testing.T) {
+	r, c, broken := threeGateways(t, fleetIn("gw-a"))
+	reconcileFleet(t, r)
+	broken["gw-a/ai-proxy"] = true
+	moveTo(t, c, "gw-b")
+	reconcileFleet(t, r)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "WithdrawError", "ai-proxy in gw-a")
+	if len(getPluginIn(t, c, "gw-a", "ai-proxy")) == 0 || len(getPluginIn(t, c, "gw-a", "key-auth")) == 0 {
+		t.Error("gw-a has an ai-proxy rule and no key-auth rule")
+	}
+	delete(broken, "gw-a/ai-proxy")
+	reconcileFleet(t, r)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionTrue, "Synced", "")
+	wantNothingIn(t, c, "gw-a")
+}

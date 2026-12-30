@@ -422,7 +422,9 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	extras, dropped := rend.appliedExtras, rend.droppedBuiltins
 	if !rend.external && len(oldGatewayNamespaces(&fleet)) > 0 {
 		// What was taken off in this namespace may still be in an old one: until those have
-		// been withdrawn too, status has to go on naming it.
+		// been withdrawn too, status has to go on naming it. For a built-in this install no
+		// longer manages that also means taking it off here again each round, the owner's rule
+		// included should they add one meanwhile: better than an upstream key left behind.
 		rend.appliedExtras = unionSorted(extras, fleet.Status.AppliedExtraPlugins)
 		rend.droppedBuiltins = nil
 	}

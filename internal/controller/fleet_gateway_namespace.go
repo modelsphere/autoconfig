@@ -124,7 +124,12 @@ func (r *ModelFleetReconciler) withdrawOwnRulesIn(ctx context.Context, fleet *ro
 			ingressRef:      fleet.Namespace + "/" + ingressName(fleet),
 			boundIngressRef: fleet.Namespace + "/" + boundIngressName(fleet)}
 		failed := false
-		for _, p := range r.pluginsOnOwnRoute(fleet) {
+		for _, p := range r.pluginsOnOwnRoute(fleet) { // key-auth comes last
+			if failed && p.name == pluginKeyAuth {
+				// After a move the Ingress is still live, and that gateway may still serve it:
+				// without this rule it would be open, with ai-proxy's upstream key attached.
+				continue
+			}
 			if err := r.upsertMatchRule(ctx, own, p, nil); err != nil && !isAbsent(err) {
 				errs, failed = append(errs, fmt.Sprintf("%s in %s: %v", p.name, ns, err)), true
 			}
