@@ -398,6 +398,18 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}
 
+	if !rend.external {
+		if err := r.recordGatewayNamespace(ctx, &fleet); err != nil {
+			reason := "StatusError"
+			if errors.Is(err, errNamespaceNotRecorded) {
+				reason = "CRDOutdated"
+			}
+			r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionFalse,
+				reason, err.Error()+" (nothing was written; a live route keeps its last configuration)"+released)
+			return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
+		}
+	}
+
 	// Plugin rules first, Ingress last. The Ingress is what makes the route reachable, so
 	// everything that guards it has to be in place before it exists: writing the Ingress
 	// first means that a failure half way through the plugins publishes a live route whose
@@ -489,31 +501,6 @@ func (r *ModelFleetReconciler) patchFinalizer(ctx context.Context, fleet *routin
 		return nil
 	}
 	return r.Patch(ctx, fleet, client.MergeFrom(before))
-}
-
-// withdrawFromOldGatewayNamespace takes this fleet's rules back out of the gateway namespace
-// it used to write to. Without it, changing spec.gateway.namespace leaves a full set of rules
-// in the old namespace bound to this fleet's Ingress reference, which nothing will ever
-// remove: the reconciler only ever sees the namespace that is there now, and the finalizer
-// cleans up the current one.
-func (r *ModelFleetReconciler) withdrawFromOldGatewayNamespace(ctx context.Context, rend *fleetRender) error {
-	old := rend.fleet.Status.AppliedGatewayNamespace
-	if old == "" || old == gatewayNamespace(rend.fleet) {
-		return nil
-	}
-	stale := &fleetRender{fleet: rend.fleet, ingressRef: rend.ingressRef,
-		boundIngressRef: rend.boundIngressRef, gatewayNS: old}
-	var errs []string
-	for _, p := range r.pluginsOnOwnRoute(rend.fleet) {
-		if err := r.upsertMatchRule(ctx, stale, p, nil); err != nil && !isAbsent(err) {
-			errs = append(errs, fmt.Sprintf("%s: %v", p.name, err))
-		}
-	}
-	if len(errs) > 0 {
-		return fmt.Errorf("withdraw rules from the previous gateway namespace %q: %s",
-			old, strings.Join(errs, "; "))
-	}
-	return nil
 }
 
 // isPublicRoute: ["*"] in authConsumers, the explicit opt-out from authentication.
@@ -1197,7 +1184,7 @@ func (r *ModelFleetReconciler) applyPluginRules(ctx context.Context, rend *fleet
 	// Reported, not fatal - see the handling in the loop below.
 	var skipped []string
 	if !rend.external { // an external route's old locations are released from status instead
-		if err := r.withdrawFromOldGatewayNamespace(ctx, rend); err != nil {
+		if err := r.withdrawFromOldGatewayNamespaces(ctx, rend.fleet); err != nil {
 			// Not fatal: the new namespace still gets its rules, and the stale ones are retried
 			// every resync. Reported, because a rule nobody can see is the thing to avoid.
 			errs = append(errs, err.Error())

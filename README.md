@@ -544,8 +544,9 @@ spec:
 升级 autoconfig 不生效,必须单独 `kubectl apply --server-side -f` 那份 CRD。
 漏了这一步而装机又设了 `--managed-plugins` 时,fleet 会报 `GatewaySynced=False/CRDOutdated` 并停止同步
 (线上路由保持原配置,禁用全部成员和删除仍然有效);默认参数不受影响。
-
-端到端验证脚本(测试集群 k8s-cpu-16)见 `tools/modelfleet/e2e_cpu16.sh`(在 vllm 仓)。
+更换 `gateway.namespace` 也需要新 CRD:写规则之前要先把目标 namespace 记进 `status.appliedGatewayNamespaces`,
+规则撤干净了才划掉,这样写到一半又换地方时,中间那个 namespace 也清得掉。旧 CRD 存不下这个字段,迁移会报
+`CRDOutdated`、什么都不写;不换 namespace 的 fleet 不受影响。
 
 ## APIConsumer CRD
 

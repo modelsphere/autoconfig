@@ -425,6 +425,11 @@ func (in *ModelFleetStatus) DeepCopyInto(out *ModelFleetStatus) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.AppliedGatewayNamespaces != nil {
+		in, out := &in.AppliedGatewayNamespaces, &out.AppliedGatewayNamespaces
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.AppliedBuiltinPlugins != nil {
 		in, out := &in.AppliedBuiltinPlugins, &out.AppliedBuiltinPlugins
 		*out = make([]string, len(*in))
