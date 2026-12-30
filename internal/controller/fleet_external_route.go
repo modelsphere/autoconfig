@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	routingv1 "autoconfig/api/v1alpha1"
@@ -167,6 +168,10 @@ func (r *ModelFleetReconciler) attachExternalRoute(ctx context.Context, rend *fl
 		return nil, fmt.Errorf("gateway.externalRoute %q does not allow this fleet: its owner has "+
 			"to annotate that Ingress with %s: %s %s", raw, allowedFleetAnnotation, fleetRef(fleet), unchanged)
 	default:
+		if !isFleetRef(allowed) {
+			return nil, fmt.Errorf("gateway.externalRoute %q: its annotation %s is %q, which has to be "+
+				"one \"<namespace>/<name>\" %s", raw, allowedFleetAnnotation, allowed, unchanged)
+		}
 		// releaseHandedOver has already let go of it.
 		has := "has no rules on it"
 		if findExternalRoute(fleet, gatewayNamespace(fleet), rend.ingressRef) != nil {
@@ -298,7 +303,7 @@ func (r *ModelFleetReconciler) releaseExternalRoutes(ctx context.Context, fleet 
 
 // releaseHandedOver releases every recorded route whose owner's annotation now names another
 // fleet, wherever the spec points. Naming somebody else is a decision; a missing annotation or
-// Ingress is not, and leaves the rules in place.
+// Ingress, or a value that names no single fleet, is not, and leaves the rules in place.
 //
 // The note says what became of them, for whatever this round goes on to report.
 func (r *ModelFleetReconciler) releaseHandedOver(ctx context.Context, fleet *routingv1.ModelFleet) string {
@@ -317,7 +322,7 @@ func (r *ModelFleetReconciler) releaseHandedOver(ctx context.Context, fleet *rou
 			}
 			continue
 		}
-		if allowed := strings.TrimSpace(ing.Annotations[allowedFleetAnnotation]); allowed != "" && allowed != fleetRef(fleet) {
+		if allowed := strings.TrimSpace(ing.Annotations[allowedFleetAnnotation]); isFleetRef(allowed) && allowed != fleetRef(fleet) {
 			handed[a.GatewayNamespace+"\x00"+a.Route] = true
 			names = append(names, ns+"/"+name)
 		}
@@ -334,6 +339,12 @@ func (r *ModelFleetReconciler) releaseHandedOver(ctx context.Context, fleet *rou
 	}
 	return note + "; this fleet's rules on " + strings.Join(names, ", ") + " were withdrawn first, " +
 		"because its owner now allows another fleet"
+}
+
+// isFleetRef: "<namespace>/<name>", once.
+func isFleetRef(s string) bool {
+	ns, name, ok := strings.Cut(s, "/")
+	return ok && len(validation.IsDNS1123Label(ns)) == 0 && len(validation.IsDNS1123Subdomain(name)) == 0
 }
 
 // servedNowhere: the fleet has rules on no external route and publishes none of its own.
@@ -399,21 +410,25 @@ func (r *ModelFleetReconciler) withdrawUnmanaged(ctx context.Context, rend *flee
 	return nil
 }
 
-// ensureBuiltinRecord fills in status.appliedBuiltinPlugins for a fleet reconciled before the
-// field existed - by a controller that managed all of them, and may have written some without
-// ever completing a sync - and reports whether the record is there.
+// ensureBuiltinRecord fills in status.appliedBuiltinPlugins before anything is written, and
+// reports whether the record is there. A fleet reconciled before the field existed was so by a
+// controller that managed all of them, and may have written some without ever completing a sync.
 //
 // It is not when the CRD in the cluster predates the field: `helm upgrade` does not touch crds/,
 // and the API server drops what the schema does not have. Taking the missing record for an old
 // fleet would then withdraw the gateway owner's rules again on every round.
 func (r *ModelFleetReconciler) ensureBuiltinRecord(ctx context.Context, fleet *routingv1.ModelFleet) (bool, error) {
-	if !lacksBuiltinRecord(&fleet.Status) {
+	if len(fleet.Status.AppliedBuiltinPlugins) > 0 {
 		return true, nil
 	}
 	saved := fleet.DeepCopy()
-	saved.Status.AppliedBuiltinPlugins = knownNames()
+	if lacksBuiltinRecord(&fleet.Status) {
+		saved.Status.AppliedBuiltinPlugins = knownNames()
+	} else {
+		saved.Status.AppliedBuiltinPlugins = r.appliedBuiltins(&fleet.Status, nil, true)
+	}
 	if err := r.Status().Patch(ctx, saved, client.MergeFrom(fleet)); err != nil {
-		return false, fmt.Errorf("record the plugins an earlier version managed: %w", err)
+		return false, fmt.Errorf("record the plugins this fleet may have rules in: %w", err)
 	}
 	fleet.Status.AppliedBuiltinPlugins = saved.Status.AppliedBuiltinPlugins
 	fleet.ResourceVersion = saved.ResourceVersion

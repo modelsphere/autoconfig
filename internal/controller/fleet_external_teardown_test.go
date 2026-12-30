@@ -567,3 +567,69 @@ func TestOldCRDLeavesTheOwnersRules(t *testing.T) {
 	wantCond(t, c, condGatewaySynced, metav1.ConditionTrue, "AllMembersDisabled", "")
 	wantRules(t, c, gw, "ai-proxy", ownRef, 1)
 }
+
+// A typo in the annotation is not a handover.
+func TestMalformedConsentKeepsTheRules(t *testing.T) {
+	for _, v := range []string{"glm-5.3", "llm-route/glm-5.3,llm-route/b", "llm-route/", "a/b/c"} {
+		r, c := sharedGatewayReconciler(t, readyRoutes(sharedGatewayFleet(extRoute),
+			wasmPlugin("ai-backend-router"), streamGuardPlugin())...)
+		reconcileFleet(t, r)
+		allowFleet(t, c, extRef, v)
+		reconcileFleet(t, r)
+		wantRules(t, c, gw, "ai-backend-router", extRef, 1)
+		wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "ExternalRouteError", "has to be one")
+	}
+}
+
+// Our own Ingress taking its time does not keep rules on somebody else's route.
+func TestSlowIngressDoesNotHoldExternalRoutes(t *testing.T) {
+	for name, stop := range map[string]func(*routingv1.ModelFleet) *routingv1.ModelFleet{"offline": disableAll, "delete": deleting} {
+		t.Run(name, func(t *testing.T) {
+			f := stop(sharedGatewayFleet(extRoute))
+			f.Status.AppliedExternalRoutes = applied(gw, extRef, "ai-backend-router")
+			ing := ownIngress()
+			ing.Finalizers = []string{"example.com/slow"}
+			r, c := sharedGatewayReconciler(t, readyRoutes(f, ing,
+				wasmPlugin("ai-backend-router", routeRule(extRef), routeRule(ownRef)), streamGuardPlugin())...)
+			reconcileFleet(t, r)
+			wantRules(t, c, gw, "ai-backend-router", extRef, 0)
+			wantRules(t, c, gw, "ai-backend-router", ownRef, 1)
+			wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "Withdrawing", "")
+		})
+	}
+}
+
+func TestRevokeKeepsAnEntryOfAnotherShape(t *testing.T) {
+	ka := wasmPlugin("key-auth")
+	entry := map[string]any{"name": "tenant-a", "credential": "Bearer owner"}
+	_ = unstructured.SetNestedSlice(ka.Object, []any{entry}, "spec", "defaultConfig", "consumers")
+	a := apiConsumer("tenant-a")
+	controllerutil.AddFinalizer(a, consumerFinalizer)
+	r, c := newConsumerReconciler(t, a, ka, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: a.Namespace,
+		Name: a.Spec.CredentialsSecretRef}, Data: map[string][]byte{"k": []byte("sk-tenant-a")}})
+	r.RevokeOnly = true
+	if err := c.Delete(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(a)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(ka), ka); err != nil {
+		t.Fatal(err)
+	}
+	live, _, _ := unstructured.NestedSlice(ka.Object, "spec", "defaultConfig", "consumers")
+	if !reflect.DeepEqual(live, []any{entry}) {
+		t.Errorf("consumers = %v, want the owner's entry", live)
+	}
+}
+
+// A new fleet is not published either until the CRD can store what it is about to write.
+func TestOldCRDStopsANewFleetBeforeItWrites(t *testing.T) {
+	r, c := sharedGatewayReconciler(t, readyRoutes(sharedGatewayFleet(extRoute),
+		wasmPlugin("ai-backend-router"), streamGuardPlugin())...)
+	writes := 0
+	oldCRD(r, c, &writes)
+	reconcileFleet(t, r)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "CRDOutdated", "")
+	wantRules(t, c, gw, "ai-backend-router", extRef, 0)
+}

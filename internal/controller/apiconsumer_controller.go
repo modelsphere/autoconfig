@@ -1073,7 +1073,12 @@ func (r *APIConsumerReconciler) withoutKeysOf(ctx context.Context, c *routingv1.
 			return nil, nil, fmt.Errorf("cannot tell which credentials of key-auth consumer %q are this "+
 				"object's: %w", name, keysErr)
 		}
-		creds, _, _ := unstructured.NestedSlice(m, "credentials")
+		creds, found, err := unstructured.NestedSlice(m, "credentials")
+		if err != nil || !found {
+			// Not the shape this controller writes (key-auth also takes one "credential").
+			next, rest = append(next, item), append(rest, name)
+			continue
+		}
 		left := slices.DeleteFunc(slices.Clone(creds), func(v any) bool {
 			s, _ := v.(string)
 			return mine[strings.TrimPrefix(s, bearerPrefixValue)]

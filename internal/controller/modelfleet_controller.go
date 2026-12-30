@@ -282,7 +282,7 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 				return ctrl.Result{}, err
 			}
 			if !gone {
-				return ctrl.Result{RequeueAfter: time.Second}, nil
+				return r.waitForOwnIngress(ctx, req.NamespacedName, &fleet, nil), nil
 			}
 			// The plugin rules live in another namespace, in objects we do not own, so they
 			// have to be withdrawn by hand before we let the object go.
@@ -329,7 +329,7 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
 		}
 		if !gone {
-			return ctrl.Result{RequeueAfter: time.Second}, nil
+			return r.waitForOwnIngress(ctx, req.NamespacedName, &fleet, rend), nil
 		}
 		if err := r.cleanupPluginRules(ctx, &fleet); err != nil {
 			r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionFalse,
@@ -452,6 +452,18 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionTrue, "Synced", syncMsg)
 	return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
+}
+
+// waitForOwnIngress: this fleet's own Ingress is still terminating, so the rules guarding it
+// stay. The ones on external routes have nothing to do with it and go now.
+func (r *ModelFleetReconciler) waitForOwnIngress(ctx context.Context, nn types.NamespacedName,
+	fleet *routingv1.ModelFleet, rend *fleetRender) ctrl.Result {
+	msg := "waiting for this fleet's own Ingress to finish terminating before its plugin rules are withdrawn"
+	if err := r.releaseExternalRoutes(ctx, fleet, nil); err != nil {
+		msg += "; " + err.Error()
+	}
+	r.setFleetStatus(ctx, nn, rend, condGatewaySynced, metav1.ConditionFalse, "Withdrawing", msg)
+	return ctrl.Result{RequeueAfter: time.Second}
 }
 
 // patchFinalizer adds or removes our finalizer with a merge patch touching nothing else.
