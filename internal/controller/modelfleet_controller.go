@@ -204,8 +204,6 @@ type fleetRender struct {
 	upstreamKeyDefaulted bool
 	// defaultMember: the member the plugin falls back to, with the default expanded.
 	defaultMember string
-	// allDisabled: every member is disabled, i.e. the model was deliberately taken offline.
-	allDisabled bool
 	// skippedPlugins: rules this round did not write because the plugin's own global config
 	// could not support them. Surfaced on the fleet, because the alternative to writing them
 	// was silence about a protection that is not running.
@@ -256,6 +254,8 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			// Deleting the Ingress ourselves and waiting for it to be gone closes the window.
 			gone, err := r.deleteIngress(ctx, &fleet)
 			if err != nil {
+				r.setFleetStatus(ctx, req.NamespacedName, nil, condGatewaySynced, metav1.ConditionFalse,
+					"WithdrawError", err.Error())
 				return ctrl.Result{}, err
 			}
 			if !gone {
@@ -279,19 +279,21 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{Requeue: true}, nil
 	}
 
-	rend, err := r.resolve(ctx, &fleet)
-	if err != nil {
-		// Nothing has been written at this point, which for a fleet that is already live
-		// means its route keeps serving on its last good configuration. Say so in the
-		// message: "ResolveError" on its own reads as "the route is down", and an operator
-		// who believes that will go looking in the wrong place.
+	// A route whose owner has named another fleet is let go of before anything else: that fleet
+	// waits for it, and two fleets trading routes would otherwise wait for each other forever.
+	if err := r.releaseHandedOver(ctx, &fleet); err != nil {
 		r.setFleetStatus(ctx, req.NamespacedName, nil, condGatewaySynced, metav1.ConditionFalse,
-			"ResolveError", err.Error()+" (nothing was written; any rules already on the "+
-				"gateway are unchanged and a live route keeps serving its last configuration)")
+			"WithdrawError", err.Error())
 		return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
 	}
 
-	if rend.allDisabled {
+	// Before the spec is judged: taking a model offline has to work on a fleet whose spec this
+	// install refuses, or whose Secret has gone.
+	if allMembersDisabled(&fleet) {
+		rend, resolveErr := r.resolve(ctx, &fleet)
+		if resolveErr != nil {
+			rend = offlineRender(&fleet)
+		}
 		// Route first, rules after - the teardown order, for the same reason: a live Ingress
 		// whose key-auth rule has already gone is an open route.
 		gone, err := r.deleteIngress(ctx, &fleet)
@@ -318,10 +320,26 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 				"the route itself is still live and is not this controller's to take down - its " +
 				"owner has to, to stop requests reaching its backend"
 		}
+		if resolveErr != nil {
+			msg += "; before a member can be enabled again: " + resolveErr.Error()
+		}
+		rend.appliedExtras = nil // withdrawn just now
 		rend.noteGuard(false, "AllMembersDisabled", "this fleet has no rules on the gateway "+
 			"while every member is disabled, the repetition guard's included")
 		r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionTrue,
 			"AllMembersDisabled", msg)
+		return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
+	}
+
+	rend, err := r.resolve(ctx, &fleet)
+	if err != nil {
+		// Nothing has been written at this point, which for a fleet that is already live
+		// means its route keeps serving on its last good configuration. Say so in the
+		// message: "ResolveError" on its own reads as "the route is down", and an operator
+		// who believes that will go looking in the wrong place.
+		r.setFleetStatus(ctx, req.NamespacedName, nil, condGatewaySynced, metav1.ConditionFalse,
+			"ResolveError", err.Error()+" (nothing was written; any rules already on the "+
+				"gateway are unchanged and a live route keeps serving its last configuration)")
 		return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
 	}
 
@@ -330,7 +348,7 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// live route without its key-auth rule is an open one - route first, rules after, as in
 	// every teardown here.
 	if !rend.hasBound && !rend.external {
-		gone, err := r.deleteIngressNamed(ctx, fleet.Namespace, boundIngressName(&fleet))
+		gone, err := r.deleteIngressNamed(ctx, &fleet, boundIngressName(&fleet))
 		if err != nil {
 			r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionFalse,
 				"IngressError", fmt.Sprintf("take down the bound route of a public fleet: %v", err))
@@ -559,6 +577,11 @@ func (r *ModelFleetReconciler) checkModelNameIsUnique(ctx context.Context, fleet
 		if name != modelName || gatewayNamespace(other) != gwNS {
 			continue
 		}
+		if fleet.Spec.Gateway.ExternalRoute != "" && other.Spec.Gateway.ExternalRoute != "" {
+			// Neither publishes a route, so nothing matches on the name twice: the gateway's
+			// owner decides which requests reach which of their two routes.
+			continue
+		}
 		if olderThan(other, fleet) {
 			return fmt.Errorf("modelName %q is already served on gateway %q by ModelFleet %s/%s, "+
 				"which was created first; two fleets with one model name publish two Ingresses "+
@@ -588,6 +611,8 @@ func (r *ModelFleetReconciler) resolve(ctx context.Context, fleet *routingv1.Mod
 		ingressRef:      fleet.Namespace + "/" + ingressName(fleet),
 		boundIngressRef: fleet.Namespace + "/" + boundIngressName(fleet),
 		hasBound:        !isPublicRoute(fleet),
+		// Until a round changes it: a round that fails early must not forget what is live.
+		appliedExtras: fleet.Status.AppliedExtraPlugins,
 	}
 	externalRef, err := externalRouteRef(fleet)
 	if err != nil {
@@ -618,20 +643,6 @@ func (r *ModelFleetReconciler) resolve(ctx context.Context, fleet *routingv1.Mod
 		}
 		if rend.defaultMember == "" && len(fleet.Spec.Members) > 0 {
 			rend.defaultMember = fleet.Spec.Members[0].Name
-		}
-	}
-	// Every member disabled is "take this model offline", and the only way to mean it is to
-	// stop publishing the route. The plugin cannot express "serve nobody": when nothing is
-	// selectable it routes to `default` unconditionally - not even `enabled: false` stops it
-	// ("model %q has no enabled backend with weight > 0; routing to its default backend
-	// %q"). Leaving the route up would therefore send 100% of traffic to a member someone
-	// had just drained, which is the exact opposite of what they asked for, and on a
-	// single-member fleet - the common case - the kill switch would do nothing at all.
-	rend.allDisabled = len(fleet.Spec.Members) > 0
-	for _, m := range fleet.Spec.Members {
-		if !m.Disabled {
-			rend.allDisabled = false
-			break
 		}
 	}
 	if err := r.checkModelNameIsUnique(ctx, fleet, rend.modelName); err != nil {
@@ -1147,6 +1158,11 @@ func (r *ModelFleetReconciler) applyPluginRules(ctx context.Context, rend *fleet
 			errs = append(errs, err.Error())
 		}
 	}
+	if !rend.external {
+		if err := r.withdrawUnmanaged(ctx, rend); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
 	extra := rend.fleet.Spec.Gateway.ExtraPlugins
 	rendered := r.renderedPlugins()
 	if !r.Plugins.ManagesPlugin(pluginStreamGuard) {
@@ -1381,7 +1397,9 @@ func (r *ModelFleetReconciler) upsertMatchRule(ctx context.Context, rend *fleetR
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		obj := &unstructured.Unstructured{}
 		obj.SetGroupVersionKind(wasmPluginGVK)
-		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: p.name}, obj); err != nil {
+		// Live, not cached: a withdrawal that reads a copy from before our own last write
+		// finds nothing to take out, and the record of that rule is then dropped for good.
+		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: ns, Name: p.name}, obj); err != nil {
 			return err
 		}
 		// Would our rule be unwritable given this plugin's own global config? Asked after the
@@ -1420,6 +1438,14 @@ func (r *ModelFleetReconciler) upsertMatchRule(ctx context.Context, rend *fleetR
 			} else {
 				cfg = def
 			}
+		}
+		if rend.external && !holdsRule(rend, p.name) {
+			// Not recorded as ours, so a rule that is there is the owner's.
+			if cfg == nil {
+				return unusableErr(p.name, unusableWhy)
+			}
+			return fmt.Errorf("the plugin only just became usable on this gateway; its rule is " +
+				"written next round, once it is recorded in status")
 		}
 		rules, _, err := unstructured.NestedSlice(obj.Object, "spec", "matchRules")
 		if err != nil {
@@ -1523,23 +1549,32 @@ func (r *ModelFleetReconciler) deleteIngress(ctx context.Context, fleet *routing
 	// What teardown cannot do on a gateway-owned route is stop traffic: all that is left is
 	// withdrawing the rules. See the warning on spec.gateway.externalRoute.
 	// The bound one first: it is the one only a binding reaches.
-	boundGone, err := r.deleteIngressNamed(ctx, fleet.Namespace, boundIngressName(fleet))
+	boundGone, err := r.deleteIngressNamed(ctx, fleet, boundIngressName(fleet))
 	if err != nil {
 		return false, err
 	}
-	directGone, err := r.deleteIngressNamed(ctx, fleet.Namespace, ingressName(fleet))
+	directGone, err := r.deleteIngressNamed(ctx, fleet, ingressName(fleet))
 	return boundGone && directGone, err
 }
 
 // deleteIngressNamed removes one Ingress and reports whether it is actually gone.
-func (r *ModelFleetReconciler) deleteIngressNamed(ctx context.Context, ns, name string) (bool, error) {
-	nn := types.NamespacedName{Namespace: ns, Name: name}
+//
+// Only one this controller made. An Ingress of that name that somebody else took over is an
+// error rather than "gone": reporting it gone would go on to withdraw the key-auth rule that
+// may be all that keeps it closed.
+func (r *ModelFleetReconciler) deleteIngressNamed(ctx context.Context, fleet *routingv1.ModelFleet, name string) (bool, error) {
+	nn := types.NamespacedName{Namespace: fleet.Namespace, Name: name}
 	var ing networkingv1.Ingress
 	if err := r.Get(ctx, nn, &ing); err != nil {
 		if isAbsent(err) {
 			return true, nil
 		}
 		return false, err
+	}
+	if ing.Labels["app.kubernetes.io/managed-by"] != "autoconfig" && !metav1.IsControlledBy(&ing, fleet) {
+		return false, fmt.Errorf("Ingress %s has the name of this fleet's own route but was not "+
+			"created by this controller, so neither it nor the plugin rules bound to it were "+
+			"touched; rename or remove it", nn)
 	}
 	if ing.DeletionTimestamp.IsZero() {
 		if err := r.Delete(ctx, &ing); err != nil && !isAbsent(err) {
@@ -1604,11 +1639,17 @@ func (r *ModelFleetReconciler) setFleetStatus(ctx context.Context, nn types.Name
 		}
 		st := &fleet.Status
 		prev := st.DeepCopy()
+		// What this round acted on, which is not what is there now if the spec was edited while
+		// it ran: recording the newer one would claim a gateway namespace nothing was written to.
+		gen, gwNS := fleet.Generation, gatewayNamespace(&fleet)
+		if rend != nil {
+			gen, gwNS = rend.fleet.Generation, gatewayNamespace(rend.fleet)
+		}
 		if syncStatus == metav1.ConditionTrue {
 			// Only on success. observedGeneration == generation is THE convergence signal
 			// console and decision-gen poll; advancing it on a failed reconcile tells them
 			// the new split is live while nothing was written and the table is frozen.
-			st.ObservedGeneration = fleet.Generation
+			st.ObservedGeneration = gen
 		}
 		if rend != nil {
 			st.ModelName = rend.modelName
@@ -1625,10 +1666,11 @@ func (r *ModelFleetReconciler) setFleetStatus(ctx context.Context, nn types.Name
 			st.MemberCount = int32(len(st.Members))
 			st.AppliedExtraPlugins = rend.appliedExtras
 			st.BoundConsumers = rend.boundConsumers
+			st.AppliedBuiltinPlugins = r.appliedBuiltins(st, syncStatus == metav1.ConditionTrue)
 			if syncStatus == metav1.ConditionTrue {
 				// Only on success: claiming a namespace whose rules were not written would
 				// make the next round withdraw from the namespace it is trying to write to.
-				st.AppliedGatewayNamespace = gatewayNamespace(&fleet)
+				st.AppliedGatewayNamespace = gwNS
 			}
 			st.TotalCapacity = totalCapacity(st.Members)
 
@@ -1647,15 +1689,15 @@ func (r *ModelFleetReconciler) setFleetStatus(ctx context.Context, nn types.Name
 				policyMsg = "trafficPolicy references members that no longer exist, ignored: " +
 					strings.Join(rend.orphans, ", ")
 			}
-			setCond(st, condPolicyApplied, policyOK, policyReason, policyMsg, fleet.Generation)
+			setCond(st, condPolicyApplied, policyOK, policyReason, policyMsg, gen)
 			if gs, reason, msg, decided := streamGuardCondition(rend); decided {
-				setCond(st, condStreamGuard, gs, reason, msg, fleet.Generation)
+				setCond(st, condStreamGuard, gs, reason, msg, gen)
 			}
 		}
-		setCond(st, syncType, syncStatus, reason, msg, fleet.Generation)
+		setCond(st, syncType, syncStatus, reason, msg, gen)
 
 		ready, readyReason, readyMsg := fleetReadiness(st, syncStatus)
-		setCond(st, condReady, ready, readyReason, readyMsg, fleet.Generation)
+		setCond(st, condReady, ready, readyReason, readyMsg, gen)
 
 		// A settled fleet is not rewritten. The status write is an update event on the
 		// fleet, which this controller watches with no predicate, so stamping lastSyncTime

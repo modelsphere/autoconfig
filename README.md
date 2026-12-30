@@ -493,11 +493,16 @@ spec:
 - **`key-auth` 不在集合里时,`externalRoute` 变成必填**。否则这边照样建出
   `llm-fleet-<name>`、却不给它写 allow 名单 —— 而这个网关默认**不拒绝**任何请求,
   那就是一条**开放路由**,不是一条关闭的。
-- **`key-auth` 不在集合里时,四个 consumer 侧控制器都不启动**(`APIConsumer` reconciler、
+- **`key-auth` 不在集合里时,四个 consumer 侧控制器都不再写入**(`APIConsumer` reconciler、
   `KeyAuthReconciler`、网关巡检、名字路由)。它们存在的目的就是写那一个插件,而
   `ourGateway()` 会认领网关 ns 下任何没打标签的 `key-auth` —— 不关掉就会去接管一个
   明确告诉它别碰的网关的 consumer 列表。这个判定**只能在启动时做**:它们在任何 fleet
   出现之前就已经在跑了,没有哪个 CR 字段拦得住。
+  唯一保留的是**删除**:以前由本装机写入过的 `APIConsumer`,删除时仍会从 `key-auth` 里撤掉它
+  自己那一条 key 并放行 finalizer,列表里其他内容一概不动。
+- **两个参数显式传空值会启动失败**。空值多半是模板变量没渲染出来,按默认值理解就等于给了最宽的权限。
+- **中途缩小 `--managed-plugins`** 时,本装机以前写在 fleet **自建路由**上的规则会撤一次
+  (`ai-proxy` 那条带上游 key)。依据是 `status.appliedBuiltinPlugins`;从没管过的插件不碰。
 - **`--extra-plugins-allowed` 决定 fleet 能碰哪些非内置插件**。`extraPlugins` 的用途是
   「加个 controller 不认识的插件、不用改 controller」,独立网关上这个决定权归 fleet 作者
   是对的;共享网关上射程里就包括了平台自己的 `model-router`、`model-binding`、鉴权和限流
@@ -508,7 +513,14 @@ spec:
 - **路由主人要先同意**:目标 Ingress 必须存在,并带上
   `routing.modelsphere.dev/allowed-fleet: "<fleet 的 ns>/<fleet 名>"`。没有这一条,任何能写
   ModelFleet 的人都能改写网关上任意一条路由的决策表。注解**丢了**只报错、保留现有规则
-  (多半是误删);注解**改成别的 fleet** 则视为移交,本 fleet 撤掉自己的规则。
+  (多半是误删);注解**改成别的 fleet** 则视为移交,本 fleet 立即撤掉自己的规则,不管它的
+  spec 此刻指向哪、能不能同步成功 —— 所以两个 fleet 可以互换路由。
+- **路由上已有别人写的同插件规则时,拒绝挂载**,消息里会列出是哪些插件。规则是整条替换的,
+  覆盖了就还不回去。要么路由主人先删掉,要么 fleet 不配那个插件(断流防护用
+  `streamGuard.disabled: true`)。
+- **`externalRoute` 不能指向 `llm-fleet-<name>` 这个名字**,那是本 controller 给自建 Ingress 用的;
+  撞名但不是它建的 Ingress,它不会删。
+- **同一个 modelName 可以挂多条外部路由**(每条一个 fleet);自建路由仍然一个 modelName 只能有一个。
 - **`key-auth` 归本装机管时,`externalRoute` 会被拒绝**。allow 名单若是我们写的,fleet 离开
   这条路由时就得撤掉它,而路由还活着 —— 那就成了开放路由。
 - **一条路由同一时刻只属于一个 fleet**(规则是整条替换的)。前一个 fleet 的规则撤干净之前,
@@ -519,7 +531,7 @@ spec:
 - **迁移是先立后破**:新路由的规则全部写成功后,才拆 fleet 自己的 Ingress 和旧路由上的规则。
 - **`StreamGuardActive` condition**:断流防护到底有没有在这条路由上跑,以及没跑的原因
   (`Active` / `ActiveFromExtraPlugins` / `PluginAbsent` / `NoDetectors` / `DisabledBySpec` /
-  `OverrideNotWritten` / `WriteFailed` / `AllMembersDisabled` / `NotManagedHere`)。
+  `OverrideNotWritten` / `WriteFailed` / `AllMembersDisabled` / `RouteNotHeld` / `NotManagedHere`)。
   插件缺失原先是**静默**的 —— 从外面看,「这条路由没防护」和「有防护」长得一模一样。
   告警规则匹配 condition,匹配不了散文。
 

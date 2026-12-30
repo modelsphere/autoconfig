@@ -504,10 +504,7 @@ func TestExternalRouteCleanupWithdrawsRulesAndLeavesTheRoute(t *testing.T) {
 // written, with nothing pointing at it any more.
 func TestExternalRouteMoveTakesDownTheFleetsOwnRoute(t *testing.T) {
 	f := sharedGatewayFleet("higress-system/platform-route-glm")
-	ownIngress := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{
-		Name: "llm-fleet-glm-5.3", Namespace: "llm-route"}}
-
-	r, c := sharedGatewayReconciler(t, f, ownIngress,
+	r, c := sharedGatewayReconciler(t, f, ownIngress(),
 		modelRoute("glm-53-h100", "llm-route", "glm-53-h100", 2, true),
 		modelRoute("glm-53-ascend", "llm-route", "glm-53-ascend", 1, true),
 		wasmPlugin("ai-backend-router",

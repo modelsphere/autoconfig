@@ -70,7 +70,7 @@ func TestExternalRouteNeedsItsOwnersConsent(t *testing.T) {
 		"no annotation":      {platformIngress(extRoute, ""), allowedFleetAnnotation},
 		"another fleet":      {platformIngress(extRoute, "team-b/other"), "team-b/other"},
 		"our own Ingress":    {own, "publishes itself"},
-		"rule shared by two": {platformIngress(extRoute, "llm-route/glm-5.3"), "together with other routes"},
+		"rule shared by two": {platformIngress(extRoute, "llm-route/glm-5.3"), "already has a rule this fleet did not write"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := sharedGatewayFleet(extRoute)
@@ -134,14 +134,16 @@ func TestGatewayNamespaceMoveCleansTheOldNamespace(t *testing.T) {
 	wantRules(t, c, "gw-b", "ai-backend-router", "gw-a/route", 1)
 }
 
-// A route changes hands once, however long the leaving fleet keeps failing: the successor waits
-// while the old rules are there, and once it has the route nobody deletes from under it.
+// A route changes hands when its owner says so, even while the leaving fleet keeps failing, and
+// once the successor has it nobody deletes from under it.
 func TestRouteHandoverIsNotFoughtOver(t *testing.T) {
 	a := withExtra(sharedGatewayFleet("higress-system/route-2"), "model-router", `{"a":1}`) // refused: never syncs
 	a.Status.AppliedExternalRoutes = applied("higress-system", "route-1", "ai-backend-router")
 	b := sharedGatewayFleet("higress-system/route-1")
 	b.Name, b.Spec.ModelName = "b", "b"
 	r, c := sharedGatewayReconciler(t, readyRoutes(a, b, streamGuardPlugin(),
+		platformIngress("higress-system/route-1", "llm-route/glm-5.3"),
+		platformIngress("higress-system/route-2", "llm-route/glm-5.3"),
 		wasmPlugin("ai-backend-router", routeRule("route-1")))...)
 	reconcileB := func() {
 		t.Helper()
@@ -156,14 +158,13 @@ func TestRouteHandoverIsNotFoughtOver(t *testing.T) {
 		t.Fatal("a failing round must not give up the old route")
 	}
 
-	live := getFleet(t, c)
-	live.Spec.Gateway.ExtraPlugins = nil
-	if err := c.Update(context.Background(), live); err != nil {
-		t.Fatal(err)
-	}
-	reconcileFleet(t, r)
+	allowFleet(t, c, "route-1", "llm-route/b")
+	reconcileFleet(t, r) // still failing
 	wantRules(t, c, "higress-system", "ai-backend-router", "route-1", 0)
 	reconcileB()
+	live := getFleet(t, c)
+	live.Spec.Gateway.ExtraPlugins = nil
+	update(t, c, live)
 	reconcileFleet(t, r)
 	wantRules(t, c, "higress-system", "ai-backend-router", "route-1", 1)
 	wantRules(t, c, "higress-system", "ai-backend-router", "route-2", 1)
@@ -171,7 +172,7 @@ func TestRouteHandoverIsNotFoughtOver(t *testing.T) {
 
 // A move that cannot finish leaves the model on the route it had.
 func TestFailedMoveKeepsTheOwnIngress(t *testing.T) {
-	own := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: "llm-fleet-glm-5.3", Namespace: "llm-route"}}
+	own := ownIngress()
 	r, c := sharedGatewayReconciler(t, readyRoutes(sharedGatewayFleet(extRoute), own)...) // no ai-backend-router
 	reconcileFleet(t, r)
 	reconcileFleet(t, r)

@@ -30,7 +30,7 @@ func TestParsePluginPolicyRequiresTheBackendRouter(t *testing.T) {
 // The defaults are today's behaviour: every built-in managed, any passthrough accepted. This
 // is the property every existing deployment depends on, so it is asserted rather than assumed.
 func TestParsePluginPolicyDefaultsToStandalone(t *testing.T) {
-	for _, managed := range []string{"", "all"} {
+	for _, managed := range []string{"all", " all "} {
 		p, err := ParsePluginPolicy(managed, "any")
 		if err != nil {
 			t.Fatalf("managed=%q: %v", managed, err)

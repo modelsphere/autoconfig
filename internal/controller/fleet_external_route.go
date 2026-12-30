@@ -52,6 +52,13 @@ func externalRouteRef(f *routingv1.ModelFleet) (string, error) {
 func (r *ModelFleetReconciler) checkExternalRouteSpec(fleet *routingv1.ModelFleet, external bool) error {
 	g := &fleet.Spec.Gateway
 	var refused []string
+	for _, own := range []string{ingressName(fleet), boundIngressName(fleet)} {
+		if strings.TrimSpace(g.ExternalRoute) == fleet.Namespace+"/"+own {
+			return fmt.Errorf("gateway.externalRoute %q is the name this controller gives this "+
+				"fleet's own Ingress, which it takes down when the fleet moves to an external "+
+				"route; the gateway's owner has to publish the route under another name", g.ExternalRoute)
+		}
+	}
 	if external && r.Plugins.ManagesPlugin(pluginKeyAuth) {
 		// The allow-list would be ours on a route that is not. Taking the fleet off that route
 		// withdraws it, the route stays live, and with global_auth false a route with no rule
@@ -158,13 +165,12 @@ func (r *ModelFleetReconciler) attachExternalRoute(ctx context.Context, rend *fl
 		return nil, fmt.Errorf("gateway.externalRoute %q does not allow this fleet: its owner has "+
 			"to annotate that Ingress with %s: %s %s", raw, allowedFleetAnnotation, fleetRef(fleet), unchanged)
 	default:
-		// Somebody else's name is a decision, and the fleet it names cannot have the route
-		// until this one lets go of it.
-		if err := r.releaseExternalRoute(ctx, fleet, rend.ingressRef); err != nil {
+		// releaseHandedOver has already let go of it.
+		if err := r.noteUnserved(ctx, rend); err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("gateway.externalRoute %q now allows ModelFleet %s, not this one, so "+
-			"this fleet's rules have been taken off it", raw, allowed)
+		return nil, fmt.Errorf("gateway.externalRoute %q allows ModelFleet %s, not this one, so "+
+			"this fleet has no rules on it", raw, allowed)
 	}
 
 	// Held by a fleet that still has rules there. Read live for the reason Reconcile does: the
@@ -185,8 +191,11 @@ func (r *ModelFleetReconciler) attachExternalRoute(ctx context.Context, rend *fl
 		}
 	}
 
-	want := routingv1.AppliedExternalRoute{GatewayNamespace: gwNS, Route: rend.ingressRef,
-		Plugins: r.plannedPlugins(rend)}
+	plugins, err := r.claimable(ctx, rend)
+	if err != nil {
+		return nil, fmt.Errorf("gateway.externalRoute %q: %w %s", raw, err, unchanged)
+	}
+	want := routingv1.AppliedExternalRoute{GatewayNamespace: gwNS, Route: rend.ingressRef, Plugins: plugins}
 	// Recorded as the union with what was there: a plugin about to be withdrawn is still
 	// carrying our rule until it has been.
 	claim := *want.DeepCopy()
@@ -206,16 +215,57 @@ func (r *ModelFleetReconciler) attachExternalRoute(ctx context.Context, rend *fl
 	return &want, nil
 }
 
-// plannedPlugins: the plugins this round means to leave a rule in, sorted. Refused passthrough
-// entries are not among them, so they never become something teardown would "take back".
-func (r *ModelFleetReconciler) plannedPlugins(rend *fleetRender) []string {
+// claimable: the planned plugins this fleet can record as its own on the route, by name.
+//
+// One that is not installed, or whose own config cannot carry a rule, is left out: nothing will
+// be written there, and a claim with no rule behind it is one that later deletes the owner's.
+// One where the route ALREADY has a rule this fleet has no record of is refused. Rules are
+// replaced whole, so writing ours would destroy it, and leaving would not bring it back.
+func (r *ModelFleetReconciler) claimable(ctx context.Context, rend *fleetRender) ([]string, error) {
+	var out, taken []string
+	for _, p := range r.plannedPlugins(rend) {
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(wasmPluginGVK)
+		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: gatewayNamespace(rend.fleet), Name: p.name}, obj); err != nil {
+			if isAbsent(err) {
+				continue
+			}
+			return nil, fmt.Errorf("read plugin %s: %w", p.name, err)
+		}
+		if !holdsRule(rend, p.name) {
+			rules, _, err := unstructured.NestedSlice(obj.Object, "spec", "matchRules")
+			if err != nil {
+				return nil, fmt.Errorf("read plugin %s: matchRules: %w", p.name, err)
+			}
+			if slices.ContainsFunc(rules, func(item any) bool { return ruleBindsTo(item, rend.ingressRef) }) {
+				taken = append(taken, p.name)
+				continue
+			}
+		}
+		if p.unusable != nil && p.unusable(obj) != "" {
+			continue
+		}
+		out = append(out, p.name)
+	}
+	if len(taken) > 0 {
+		return nil, fmt.Errorf("the route already has a rule this fleet did not write in %s; its "+
+			"owner has to remove it first, or this fleet has to stop configuring that plugin "+
+			"(for %s, gateway.streamGuard.disabled)", strings.Join(taken, ", "), pluginStreamGuard)
+	}
+	return out, nil
+}
+
+// plannedPlugins: the plugins this round means to leave a rule in, sorted by name. Refused
+// passthrough entries are not among them, so they never become something teardown would "take
+// back".
+func (r *ModelFleetReconciler) plannedPlugins(rend *fleetRender) []fleetPlugin {
 	extra := rend.fleet.Spec.Gateway.ExtraPlugins
 	rendered := r.renderedPlugins()
 	builtin := map[string]bool{}
 	for _, p := range fleetPlugins() {
 		builtin[p.name] = true
 	}
-	var out []string
+	var out []fleetPlugin
 	for _, p := range r.Plugins.builtins() {
 		if _, overridden := extra[p.name]; overridden && !rendered[p.name] {
 			continue // counted below
@@ -224,16 +274,16 @@ func (r *ModelFleetReconciler) plannedPlugins(rend *fleetRender) []string {
 			continue // a bound route is an Ingress of ours
 		}
 		if cfg, err := p.config(rend); err != nil || cfg != nil {
-			out = append(out, p.name)
+			out = append(out, p)
 		}
 	}
 	for name := range extra {
 		if !rendered[name] && (builtin[name] || r.Plugins.allowsExtra(name)) {
-			out = append(out, name)
+			out = append(out, fleetPlugin{name: name})
 		}
 	}
-	slices.Sort(out)
-	return slices.Compact(out)
+	slices.SortFunc(out, func(a, b fleetPlugin) int { return cmp.Compare(a.name, b.name) })
+	return out
 }
 
 // releaseExternalRoutes withdraws this fleet's rules from every external route status records,
@@ -247,11 +297,118 @@ func (r *ModelFleetReconciler) releaseExternalRoutes(ctx context.Context, fleet 
 	})
 }
 
-// releaseExternalRoute releases one route, in the gateway namespace the spec names.
-func (r *ModelFleetReconciler) releaseExternalRoute(ctx context.Context, fleet *routingv1.ModelFleet, route string) error {
+// releaseHandedOver releases every recorded route whose owner's annotation now names another
+// fleet, wherever the spec points. Naming somebody else is a decision; a missing annotation or
+// Ingress is not, and leaves the rules in place.
+func (r *ModelFleetReconciler) releaseHandedOver(ctx context.Context, fleet *routingv1.ModelFleet) error {
+	handed := map[string]bool{}
+	for _, a := range fleet.Status.AppliedExternalRoutes {
+		ns, name, ok := strings.Cut(a.Route, "/")
+		if !ok {
+			ns, name = a.GatewayNamespace, a.Route // Higress's spelling inside the gateway's namespace
+		}
+		var ing networkingv1.Ingress
+		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &ing); err != nil {
+			if isAbsent(err) {
+				continue
+			}
+			return fmt.Errorf("see who external route %s/%s allows: %w", ns, name, err)
+		}
+		if allowed := strings.TrimSpace(ing.Annotations[allowedFleetAnnotation]); allowed != "" && allowed != fleetRef(fleet) {
+			handed[a.GatewayNamespace+"\x00"+a.Route] = true
+		}
+	}
+	if len(handed) == 0 {
+		return nil
+	}
 	return r.releaseWhere(ctx, fleet, func(a routingv1.AppliedExternalRoute, _ string) bool {
-		return a.GatewayNamespace == gatewayNamespace(fleet) && a.Route == route
+		return handed[a.GatewayNamespace+"\x00"+a.Route]
 	})
+}
+
+// noteUnserved records that no guard runs for this fleet, if it is on no route at all. One that
+// was refused a new route while still served from an old one keeps the answer it had.
+func (r *ModelFleetReconciler) noteUnserved(ctx context.Context, rend *fleetRender) error {
+	if len(rend.fleet.Status.AppliedExternalRoutes) > 0 {
+		return nil
+	}
+	var ing networkingv1.Ingress
+	err := r.Get(ctx, types.NamespacedName{Namespace: rend.fleet.Namespace, Name: ingressName(rend.fleet)}, &ing)
+	if isAbsent(err) {
+		rend.noteGuard(false, "RouteNotHeld", "the external route allows another fleet, so this "+
+			"one has no rules on the gateway, the repetition guard's included")
+		return nil
+	}
+	return err
+}
+
+// allMembersDisabled: "take this model offline", and the only way to mean it is to stop
+// publishing the route. The plugin cannot express "serve nobody": when nothing is selectable it
+// routes to `default` unconditionally - not even `enabled: false` stops it. Leaving the route
+// up would send 100% of traffic to a member someone had just drained, and on a single-member
+// fleet the kill switch would do nothing at all.
+func allMembersDisabled(fleet *routingv1.ModelFleet) bool {
+	return len(fleet.Spec.Members) > 0 && !slices.ContainsFunc(fleet.Spec.Members,
+		func(m routingv1.FleetMember) bool { return !m.Disabled })
+}
+
+// offlineRender: enough for the status of a fleet whose members are all disabled and whose spec
+// does not resolve.
+func offlineRender(fleet *routingv1.ModelFleet) *fleetRender {
+	rend := &fleetRender{fleet: fleet, modelName: fleet.Spec.ModelName, defaultMember: fleet.Spec.DefaultMember,
+		external: fleet.Spec.Gateway.ExternalRoute != "", appliedExtras: fleet.Status.AppliedExtraPlugins}
+	if rend.modelName == "" {
+		rend.modelName = fleet.Name
+	}
+	if rend.defaultMember == "" {
+		rend.defaultMember = fleet.Spec.Members[0].Name
+	}
+	return rend
+}
+
+// withdrawUnmanaged takes the rules of built-in plugins this install has STOPPED managing off
+// the fleet's own route: ai-proxy's carries the upstream credential, and would stay there
+// without ever being rotated again.
+//
+// Only what a previous sync recorded. A plugin this install never managed may well have a rule
+// for this Ingress - written by whoever does manage it.
+func (r *ModelFleetReconciler) withdrawUnmanaged(ctx context.Context, rend *fleetRender) error {
+	var errs []string
+	for _, p := range fleetPlugins() {
+		if r.Plugins.ManagesPlugin(p.name) || !slices.Contains(recordedBuiltins(&rend.fleet.Status), p.name) {
+			continue
+		}
+		if err := r.upsertMatchRule(ctx, rend, p, nil); err != nil && !isAbsent(err) {
+			errs = append(errs, fmt.Sprintf("%s: withdraw, no longer managed: %v", p.name, err))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// recordedBuiltins: the built-in plugins that may carry a rule of this fleet's. A fleet synced
+// before the field existed was synced by a controller that always managed all of them.
+func recordedBuiltins(st *routingv1.ModelFleetStatus) []string {
+	if len(st.AppliedBuiltinPlugins) == 0 && st.AppliedGatewayNamespace != "" {
+		return knownNames()
+	}
+	return st.AppliedBuiltinPlugins
+}
+
+// appliedBuiltins: the record after this round. A failed round may have written some rules and
+// withdrawn none, so it only ever adds.
+func (r *ModelFleetReconciler) appliedBuiltins(st *routingv1.ModelFleetStatus, synced bool) []string {
+	var out []string
+	if !synced {
+		out = slices.Clone(recordedBuiltins(st))
+	}
+	for _, p := range r.Plugins.builtins() {
+		out = append(out, p.name)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 func (r *ModelFleetReconciler) releaseWhere(ctx context.Context, fleet *routingv1.ModelFleet,
@@ -296,12 +453,15 @@ func (r *ModelFleetReconciler) saveExternalRoutes(ctx context.Context, fleet *ro
 	if equality.Semantic.DeepEqual(fleet.Status.AppliedExternalRoutes, routes) {
 		return nil
 	}
-	before := fleet.DeepCopy()
-	fleet.Status.AppliedExternalRoutes = routes
-	if err := r.Status().Patch(ctx, fleet, client.MergeFrom(before)); err != nil {
-		fleet.Status.AppliedExternalRoutes = before.Status.AppliedExternalRoutes
+	// On a copy: the response overwrites the object it is given, spec included, and the rest of
+	// this round has to act on the spec it recorded these routes for.
+	saved := fleet.DeepCopy()
+	saved.Status.AppliedExternalRoutes = routes
+	if err := r.Status().Patch(ctx, saved, client.MergeFrom(fleet)); err != nil {
 		return fmt.Errorf("record the external routes this fleet writes to: %w", err)
 	}
+	fleet.Status.AppliedExternalRoutes = routes
+	fleet.ResourceVersion = saved.ResourceVersion
 	return nil
 }
 
@@ -315,9 +475,13 @@ func findExternalRoute(fleet *routingv1.ModelFleet, gwNS, route string) *routing
 }
 
 // holdsRule: does status say this fleet may have a rule in this plugin, on the external route
-// it is attached to?
+// this render writes to?
 func holdsRule(rend *fleetRender, plugin string) bool {
-	a := findExternalRoute(rend.fleet, gatewayNamespace(rend.fleet), rend.ingressRef)
+	ns := rend.gatewayNS
+	if ns == "" {
+		ns = gatewayNamespace(rend.fleet)
+	}
+	a := findExternalRoute(rend.fleet, ns, rend.ingressRef)
 	return a != nil && slices.Contains(a.Plugins, plugin)
 }
 

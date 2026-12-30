@@ -529,6 +529,13 @@ type ModelFleetStatus struct {
 	// fleet's Ingress reference forever, with nothing in the CR pointing at them.
 	// +optional
 	AppliedGatewayNamespace string `json:"appliedGatewayNamespace,omitempty"`
+	// AppliedBuiltinPlugins: the built-in gateway plugins the install managed when this fleet
+	// was last written, so that one it stops managing has its rule taken off this fleet's own
+	// route. Recorded because the opposite case looks the same from the gateway: a rule there in
+	// a plugin this install never managed is somebody else's.
+	// +optional
+	// +listType=set
+	AppliedBuiltinPlugins []string `json:"appliedBuiltinPlugins,omitempty"`
 	// AppliedExternalRoutes: every gateway-owned route that may carry a rule of this fleet's,
 	// and in which plugins. Written BEFORE the rules are, and trimmed only after they have
 	// been withdrawn, so it is what teardown goes by: the spec says what is wanted, which is

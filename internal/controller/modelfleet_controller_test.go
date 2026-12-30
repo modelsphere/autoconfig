@@ -804,8 +804,7 @@ func TestFleetDeleteTakesTheRouteDownBeforeItsGuards(t *testing.T) {
 			"configDisable": false,
 			"config":        map[string]any{"allow": []any{"ops"}},
 		}),
-		&networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{
-			Name: "llm-fleet-glm-5.3", Namespace: "llm-route"}},
+		ownIngress(),
 	)
 	// First pass: the Ingress is deleted and the pass returns without touching any rule,
 	// because the route must be gone before the rule that keeps it closed is.

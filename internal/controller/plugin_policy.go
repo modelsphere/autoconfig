@@ -49,11 +49,18 @@ type PluginPolicy struct {
 // with nothing anywhere to say so.
 func ParsePluginPolicy(managed, extraAllowed string) (PluginPolicy, error) {
 	var p PluginPolicy
+	// Given but empty is usually a template variable that did not resolve, and reading it as the
+	// default would grant the widest access there is.
+	for flag, v := range map[string]string{"--managed-plugins": managed, "--extra-plugins-allowed": extraAllowed} {
+		if len(splitNames(v)) == 0 {
+			return p, fmt.Errorf("%s is empty; name the plugins, or leave the flag out for its default", flag)
+		}
+	}
 	known := map[string]bool{}
 	for _, fp := range fleetPlugins() {
 		known[fp.name] = true
 	}
-	if s := strings.TrimSpace(managed); s != "" && s != "all" {
+	if s := strings.TrimSpace(managed); s != "all" {
 		p.Managed = map[string]bool{}
 		for _, name := range splitNames(s) {
 			if !known[name] {
@@ -73,7 +80,7 @@ func ParsePluginPolicy(managed, extraAllowed string) (PluginPolicy, error) {
 		}
 	}
 	switch s := strings.TrimSpace(extraAllowed); s {
-	case "", "any":
+	case "any":
 		// Any non-built-in name, as before.
 	case "none":
 		p.ExtraRestricted, p.ExtraAllowed = true, map[string]bool{}

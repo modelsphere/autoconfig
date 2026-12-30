@@ -425,6 +425,11 @@ func (in *ModelFleetStatus) DeepCopyInto(out *ModelFleetStatus) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.AppliedBuiltinPlugins != nil {
+		in, out := &in.AppliedBuiltinPlugins, &out.AppliedBuiltinPlugins
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.AppliedExternalRoutes != nil {
 		in, out := &in.AppliedExternalRoutes, &out.AppliedExternalRoutes
 		*out = make([]AppliedExternalRoute, len(*in))

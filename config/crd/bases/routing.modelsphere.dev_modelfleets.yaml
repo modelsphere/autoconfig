@@ -500,6 +500,16 @@ spec:
             description: ModelFleetStatus is written only by this controller, through
               the status subresource.
             properties:
+              appliedBuiltinPlugins:
+                description: |-
+                  AppliedBuiltinPlugins: the built-in gateway plugins the install managed when this fleet
+                  was last written, so that one it stops managing has its rule taken off this fleet's own
+                  route. Recorded because the opposite case looks the same from the gateway: a rule there in
+                  a plugin this install never managed is somebody else's.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
               appliedExternalRoutes:
                 description: |-
                   AppliedExternalRoutes: every gateway-owned route that may carry a rule of this fleet's,
