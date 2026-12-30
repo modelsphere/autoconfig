@@ -557,7 +557,7 @@ func coversOthers(item any, rend *fleetRender) bool {
 // has stopped managing, ai-proxy's with the upstream credential above all, must not stay - and
 // the passthrough ones. A rule there in any other plugin is the gateway owner's.
 //
-// key-auth last, so that if the Ingress is ever still live when this runs, the rule keeping it
+// key-auth last - withdrawOwnRulesIn relies on it - so that if the Ingress is ever still live when this runs, the rule keeping it
 // closed is the last to go.
 func (r *ModelFleetReconciler) pluginsOnOwnRoute(fleet *routingv1.ModelFleet) []fleetPlugin {
 	var plugins []fleetPlugin

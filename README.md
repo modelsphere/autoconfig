@@ -547,6 +547,7 @@ spec:
 更换 `gateway.namespace` 也需要新 CRD:写规则之前要先把目标 namespace 记进 `status.appliedGatewayNamespaces`,
 规则撤干净了才划掉,这样写到一半又换地方时,中间那个 namespace 也清得掉。旧 CRD 存不下这个字段,迁移会报
 `CRDOutdated`、什么都不写;不换 namespace 的 fleet 不受影响。
+例外:旧 CRD 上**从没同步成功过**的 fleet 换 namespace 不会被拦,上一处写了一半的规则要手工清 —— 所以先更新 CRD。
 
 ## APIConsumer CRD
 

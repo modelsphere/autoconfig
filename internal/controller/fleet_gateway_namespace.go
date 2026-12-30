@@ -43,7 +43,8 @@ func ownRouteNamespaces(fleet *routingv1.ModelFleet) []string {
 // before the first rule is in it.
 //
 // An older CRD drops the field. A fleet that stays where it is needs no list, so only a move is
-// refused: that is what would leave rules nothing remembers.
+// refused: that is what would leave rules nothing remembers. One that has never completed a sync
+// cannot be told from a new one there, and is let through.
 func (r *ModelFleetReconciler) recordGatewayNamespace(ctx context.Context, fleet *routingv1.ModelFleet) error {
 	now := gatewayNamespace(fleet)
 	if slices.Contains(fleet.Status.AppliedGatewayNamespaces, now) {
