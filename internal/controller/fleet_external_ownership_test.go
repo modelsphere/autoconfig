@@ -188,6 +188,7 @@ func TestFailedMoveKeepsTheOwnIngress(t *testing.T) {
 func TestMoveWithdrawsPluginsNoLongerManaged(t *testing.T) {
 	f := sharedGatewayFleet(extRoute)
 	f.Status.AppliedExtraPlugins = []string{"ai-token-ratelimit"}
+	f.Status.AppliedGatewayNamespace = gw // synced before this install was narrowed
 	r, c := sharedGatewayReconciler(t, readyRoutes(f, wasmPlugin("ai-backend-router"), streamGuardPlugin(),
 		wasmPlugin("ai-proxy", routeRule(ownRef), routeRule(extRef)),
 		wasmPlugin("ai-token-ratelimit", routeRule(ownRef), routeRule(extRef)))...)

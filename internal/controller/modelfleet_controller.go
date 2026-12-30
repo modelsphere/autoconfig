@@ -254,6 +254,8 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			// Deleting the Ingress ourselves and waiting for it to be gone closes the window.
 			gone, err := r.deleteIngress(ctx, &fleet)
 			if err != nil {
+				// External routes have nothing to do with that Ingress.
+				err = errors.Join(err, r.releaseExternalRoutes(ctx, &fleet, nil))
 				r.setFleetStatus(ctx, req.NamespacedName, nil, condGatewaySynced, metav1.ConditionFalse,
 					"WithdrawError", err.Error())
 				return ctrl.Result{}, err
@@ -281,7 +283,8 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	// A route whose owner has named another fleet is let go of before anything else: that fleet
 	// waits for it, and two fleets trading routes would otherwise wait for each other forever.
-	if err := r.releaseHandedOver(ctx, &fleet); err != nil {
+	released, err := r.releaseHandedOver(ctx, &fleet)
+	if err != nil {
 		r.setFleetStatus(ctx, req.NamespacedName, nil, condGatewaySynced, metav1.ConditionFalse,
 			"WithdrawError", err.Error())
 		return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
@@ -298,6 +301,7 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		// whose key-auth rule has already gone is an open route.
 		gone, err := r.deleteIngress(ctx, &fleet)
 		if err != nil {
+			err = errors.Join(err, r.releaseExternalRoutes(ctx, &fleet, nil))
 			r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionFalse,
 				"WithdrawError", fmt.Sprintf("every member is disabled, but this fleet's route "+
 					"could not be taken down: %v", err))
@@ -339,7 +343,7 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		// who believes that will go looking in the wrong place.
 		r.setFleetStatus(ctx, req.NamespacedName, nil, condGatewaySynced, metav1.ConditionFalse,
 			"ResolveError", err.Error()+" (nothing was written; any rules already on the "+
-				"gateway are unchanged and a live route keeps serving its last configuration)")
+				"gateway are unchanged and a live route keeps serving its last configuration)"+released)
 		return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
 	}
 
@@ -363,7 +367,7 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if rend.external {
 		if attached, err = r.attachExternalRoute(ctx, rend); err != nil {
 			r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionFalse,
-				"ExternalRouteError", err.Error())
+				"ExternalRouteError", err.Error()+released)
 			return ctrl.Result{RequeueAfter: fleetResyncEvery}, nil
 		}
 	}
@@ -399,6 +403,7 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			err = r.withdrawOwnRoute(ctx, &fleet)
 		}
 		if err != nil {
+			err = errors.Join(err, r.releaseExternalRoutes(ctx, &fleet, attached))
 			r.setFleetStatus(ctx, req.NamespacedName, rend, condGatewaySynced, metav1.ConditionFalse,
 				"WithdrawError", fmt.Sprintf("serving from the external route, but the route this "+
 					"fleet published before could not be taken down: %v", err))
@@ -461,7 +466,7 @@ func (r *ModelFleetReconciler) withdrawFromOldGatewayNamespace(ctx context.Conte
 	stale := &fleetRender{fleet: rend.fleet, ingressRef: rend.ingressRef,
 		boundIngressRef: rend.boundIngressRef, gatewayNS: old}
 	var errs []string
-	for _, p := range pluginsOnOwnRoute(rend.fleet) {
+	for _, p := range r.pluginsOnOwnRoute(rend.fleet) {
 		if err := r.upsertMatchRule(ctx, stale, p, nil); err != nil && !isAbsent(err) {
 			errs = append(errs, fmt.Sprintf("%s: %v", p.name, err))
 		}
@@ -1475,9 +1480,9 @@ func (r *ModelFleetReconciler) upsertMatchRule(ctx context.Context, rend *fleetR
 				kept = append(kept, item)
 				continue
 			}
-			if rend.external && !bindsOnly(item, identity) {
-				// A rule covering this route AND others was written by the gateway's owner:
-				// ours name one route. Replacing it would take the plugin off the others.
+			if (rend.external || mine == nil) && coversOthers(item, rend) {
+				// Written by the gateway's owner. Replacing or withdrawing it would take the
+				// plugin off the other routes too.
 				if mine != nil {
 					return fmt.Errorf("the gateway already has a rule covering %q together with "+
 						"other routes; its owner has to take this route out of it first", identity)
@@ -1549,19 +1554,18 @@ func (r *ModelFleetReconciler) deleteIngress(ctx context.Context, fleet *routing
 	// What teardown cannot do on a gateway-owned route is stop traffic: all that is left is
 	// withdrawing the rules. See the warning on spec.gateway.externalRoute.
 	// The bound one first: it is the one only a binding reaches.
-	boundGone, err := r.deleteIngressNamed(ctx, fleet, boundIngressName(fleet))
-	if err != nil {
-		return false, err
-	}
-	directGone, err := r.deleteIngressNamed(ctx, fleet, ingressName(fleet))
-	return boundGone && directGone, err
+	// One that cannot be taken down does not keep the other one up.
+	boundGone, boundErr := r.deleteIngressNamed(ctx, fleet, boundIngressName(fleet))
+	directGone, directErr := r.deleteIngressNamed(ctx, fleet, ingressName(fleet))
+	return boundGone && directGone, errors.Join(boundErr, directErr)
 }
 
 // deleteIngressNamed removes one Ingress and reports whether it is actually gone.
 //
 // Only one this controller made. An Ingress of that name that somebody else took over is an
 // error rather than "gone": reporting it gone would go on to withdraw the key-auth rule that
-// may be all that keeps it closed.
+// may be all that keeps it closed. With no rule of ours on it there is nothing to protect, and
+// it is simply not this fleet's.
 func (r *ModelFleetReconciler) deleteIngressNamed(ctx context.Context, fleet *routingv1.ModelFleet, name string) (bool, error) {
 	nn := types.NamespacedName{Namespace: fleet.Namespace, Name: name}
 	var ing networkingv1.Ingress
@@ -1571,7 +1575,10 @@ func (r *ModelFleetReconciler) deleteIngressNamed(ctx context.Context, fleet *ro
 		}
 		return false, err
 	}
-	if ing.Labels["app.kubernetes.io/managed-by"] != "autoconfig" && !metav1.IsControlledBy(&ing, fleet) {
+	if !madeByUs(&ing, fleet) {
+		if guarded, err := r.hasRulesOn(ctx, fleet, nn.String()); err != nil || !guarded {
+			return err == nil, err
+		}
 		return false, fmt.Errorf("Ingress %s has the name of this fleet's own route but was not "+
 			"created by this controller, so neither it nor the plugin rules bound to it were "+
 			"touched; rename or remove it", nn)
@@ -1693,6 +1700,12 @@ func (r *ModelFleetReconciler) setFleetStatus(ctx context.Context, nn types.Name
 			if gs, reason, msg, decided := streamGuardCondition(rend); decided {
 				setCond(st, condStreamGuard, gs, reason, msg, gen)
 			}
+		}
+		if _, _, _, decided := streamGuardCondition(rend); !decided &&
+			meta.IsStatusConditionTrue(st.Conditions, condStreamGuard) && r.servedNowhere(ctx, &fleet) {
+			// Decided by no render: whatever stopped this round, the rule is gone.
+			setCond(st, condStreamGuard, metav1.ConditionFalse, "RouteNotHeld", "this fleet has no "+
+				"rules on any route, the repetition guard's included; see GatewaySynced", gen)
 		}
 		setCond(st, syncType, syncStatus, reason, msg, gen)
 

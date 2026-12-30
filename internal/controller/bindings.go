@@ -94,7 +94,7 @@ func bindingPlan(ctx context.Context, c client.Reader, gwNS string, plugins Plug
 			// fleet, whatever the fleet's own spec says.
 			NoModelMapping: f.Spec.Gateway.UpstreamAuthSecretRef == upstreamAuthNone ||
 				!plugins.ManagesPlugin(pluginAIProxy),
-			ExternalRoute: f.Spec.Gateway.ExternalRoute != "",
+			ExternalRoute: onExternalRoute(f),
 		})
 	}
 	blocked, err := aliasesBlocked(ctx, c, gwNS)
@@ -102,6 +102,14 @@ func bindingPlan(ctx context.Context, c client.Reader, gwNS string, plugins Plug
 		return sink.BindingPlan{}, err
 	}
 	return sink.PlanBindings(gwNS, views, fviews, blocked), nil
+}
+
+// onExternalRoute: the fleet publishes no route of its own. The spec alone does not say so: an
+// install that manages key-auth refuses externalRoute, and a fleet that was live before the
+// field was set keeps its own route - and everything that depends on it - until it has moved.
+func onExternalRoute(f *routingv1.ModelFleet) bool {
+	stillOnItsOwn := f.Status.AppliedGatewayNamespace != "" && len(f.Status.AppliedExternalRoutes) == 0
+	return f.Spec.Gateway.ExternalRoute != "" && !stillOnItsOwn
 }
 
 // aliasesBlocked: empty when the gateway can serve a bound name other than a fleet's own -

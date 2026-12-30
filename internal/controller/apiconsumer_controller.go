@@ -1596,7 +1596,7 @@ func (r *APIConsumerReconciler) gatewayNamespacesInUse(ctx context.Context) (map
 		// of a key-auth belonging to whoever installed the gateway - which is the one thing a
 		// shared-gateway install must not do, and it would do it on the strength of a field
 		// that says nothing about ownership.
-		if fleets.Items[i].Spec.Gateway.ExternalRoute != "" {
+		if onExternalRoute(&fleets.Items[i]) {
 			continue
 		}
 		if ns := fleets.Items[i].Spec.Gateway.Namespace; ns != "" {

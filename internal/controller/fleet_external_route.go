@@ -166,9 +166,6 @@ func (r *ModelFleetReconciler) attachExternalRoute(ctx context.Context, rend *fl
 			"to annotate that Ingress with %s: %s %s", raw, allowedFleetAnnotation, fleetRef(fleet), unchanged)
 	default:
 		// releaseHandedOver has already let go of it.
-		if err := r.noteUnserved(ctx, rend); err != nil {
-			return nil, err
-		}
 		return nil, fmt.Errorf("gateway.externalRoute %q allows ModelFleet %s, not this one, so "+
 			"this fleet has no rules on it", raw, allowed)
 	}
@@ -261,10 +258,6 @@ func (r *ModelFleetReconciler) claimable(ctx context.Context, rend *fleetRender)
 func (r *ModelFleetReconciler) plannedPlugins(rend *fleetRender) []fleetPlugin {
 	extra := rend.fleet.Spec.Gateway.ExtraPlugins
 	rendered := r.renderedPlugins()
-	builtin := map[string]bool{}
-	for _, p := range fleetPlugins() {
-		builtin[p.name] = true
-	}
 	var out []fleetPlugin
 	for _, p := range r.Plugins.builtins() {
 		if _, overridden := extra[p.name]; overridden && !rendered[p.name] {
@@ -278,7 +271,7 @@ func (r *ModelFleetReconciler) plannedPlugins(rend *fleetRender) []fleetPlugin {
 		}
 	}
 	for name := range extra {
-		if !rendered[name] && (builtin[name] || r.Plugins.allowsExtra(name)) {
+		if r.mayPassThrough(name) {
 			out = append(out, fleetPlugin{name: name})
 		}
 	}
@@ -300,8 +293,11 @@ func (r *ModelFleetReconciler) releaseExternalRoutes(ctx context.Context, fleet 
 // releaseHandedOver releases every recorded route whose owner's annotation now names another
 // fleet, wherever the spec points. Naming somebody else is a decision; a missing annotation or
 // Ingress is not, and leaves the rules in place.
-func (r *ModelFleetReconciler) releaseHandedOver(ctx context.Context, fleet *routingv1.ModelFleet) error {
+//
+// The note says what was released, for whatever this round goes on to report.
+func (r *ModelFleetReconciler) releaseHandedOver(ctx context.Context, fleet *routingv1.ModelFleet) (string, error) {
 	handed := map[string]bool{}
+	var names []string
 	for _, a := range fleet.Status.AppliedExternalRoutes {
 		ns, name, ok := strings.Cut(a.Route, "/")
 		if !ok {
@@ -312,34 +308,35 @@ func (r *ModelFleetReconciler) releaseHandedOver(ctx context.Context, fleet *rou
 			if isAbsent(err) {
 				continue
 			}
-			return fmt.Errorf("see who external route %s/%s allows: %w", ns, name, err)
+			return "", fmt.Errorf("see who external route %s/%s allows: %w", ns, name, err)
 		}
 		if allowed := strings.TrimSpace(ing.Annotations[allowedFleetAnnotation]); allowed != "" && allowed != fleetRef(fleet) {
 			handed[a.GatewayNamespace+"\x00"+a.Route] = true
+			names = append(names, ns+"/"+name)
 		}
 	}
 	if len(handed) == 0 {
-		return nil
+		return "", nil
 	}
-	return r.releaseWhere(ctx, fleet, func(a routingv1.AppliedExternalRoute, _ string) bool {
-		return handed[a.GatewayNamespace+"\x00"+a.Route]
-	})
+	return "; this fleet's rules on " + strings.Join(names, ", ") + " were withdrawn first, because " +
+			"its owner now allows another fleet", r.releaseWhere(ctx, fleet, func(a routingv1.AppliedExternalRoute, _ string) bool {
+			return handed[a.GatewayNamespace+"\x00"+a.Route]
+		})
 }
 
-// noteUnserved records that no guard runs for this fleet, if it is on no route at all. One that
-// was refused a new route while still served from an old one keeps the answer it had.
-func (r *ModelFleetReconciler) noteUnserved(ctx context.Context, rend *fleetRender) error {
-	if len(rend.fleet.Status.AppliedExternalRoutes) > 0 {
-		return nil
+// servedNowhere: the fleet has rules on no external route and publishes none of its own.
+func (r *ModelFleetReconciler) servedNowhere(ctx context.Context, fleet *routingv1.ModelFleet) bool {
+	if len(fleet.Status.AppliedExternalRoutes) > 0 {
+		return false
 	}
 	var ing networkingv1.Ingress
-	err := r.Get(ctx, types.NamespacedName{Namespace: rend.fleet.Namespace, Name: ingressName(rend.fleet)}, &ing)
-	if isAbsent(err) {
-		rend.noteGuard(false, "RouteNotHeld", "the external route allows another fleet, so this "+
-			"one has no rules on the gateway, the repetition guard's included")
-		return nil
-	}
-	return err
+	err := r.Get(ctx, types.NamespacedName{Namespace: fleet.Namespace, Name: ingressName(fleet)}, &ing)
+	return isAbsent(err) || (err == nil && !madeByUs(&ing, fleet))
+}
+
+// madeByUs: did this controller create the Ingress that has one of this fleet's names?
+func madeByUs(ing *networkingv1.Ingress, fleet *routingv1.ModelFleet) bool {
+	return ing.Labels["app.kubernetes.io/managed-by"] == "autoconfig" || metav1.IsControlledBy(ing, fleet)
 }
 
 // allMembersDisabled: "take this model offline", and the only way to mean it is to stop
@@ -485,24 +482,31 @@ func holdsRule(rend *fleetRender, plugin string) bool {
 	return a != nil && slices.Contains(a.Plugins, plugin)
 }
 
-func bindsOnly(item any, route string) bool {
+// coversOthers: the rule names an Ingress that is not one of this render's routes, so it was
+// written by the gateway's owner: ours never do.
+func coversOthers(item any, rend *fleetRender) bool {
 	m, _ := item.(map[string]any)
 	list, _, _ := unstructured.NestedStringSlice(m, "ingress")
-	return len(list) == 1 && list[0] == route
+	return slices.ContainsFunc(list, func(ref string) bool {
+		return ref != rend.ingressRef && ref != rend.boundIngressRef
+	})
 }
 
-// pluginsOnOwnRoute: every plugin that could have a rule bound to an Ingress this fleet
-// publishes itself. The FULL built-in table, whatever this install manages today: the Ingress
-// is named after the fleet, so a rule bound to it is ours, and one left from when the install
-// managed more - ai-proxy's carries the upstream credential - is exactly what must not stay.
+// pluginsOnOwnRoute: every plugin that may carry a rule of ours bound to an Ingress this fleet
+// publishes itself: the built-in ones this install manages or a previous sync recorded - one it
+// has stopped managing, ai-proxy's with the upstream credential above all, must not stay - and
+// the passthrough ones. A rule there in any other plugin is the gateway owner's.
 //
 // key-auth last, so that if the Ingress is ever still live when this runs, the rule keeping it
 // closed is the last to go.
-func pluginsOnOwnRoute(fleet *routingv1.ModelFleet) []fleetPlugin {
-	plugins := fleetPlugins()
+func (r *ModelFleetReconciler) pluginsOnOwnRoute(fleet *routingv1.ModelFleet) []fleetPlugin {
+	var plugins []fleetPlugin
 	seen := map[string]bool{}
-	for _, p := range plugins {
-		seen[p.name] = true
+	recorded := recordedBuiltins(&fleet.Status)
+	for _, p := range fleetPlugins() {
+		if r.Plugins.ManagesPlugin(p.name) || slices.Contains(recorded, p.name) {
+			plugins, seen[p.name] = append(plugins, p), true
+		}
 	}
 	add := func(name string) {
 		if !seen[name] {
@@ -510,7 +514,9 @@ func pluginsOnOwnRoute(fleet *routingv1.ModelFleet) []fleetPlugin {
 		}
 	}
 	for name := range fleet.Spec.Gateway.ExtraPlugins {
-		add(name)
+		if r.mayPassThrough(name) {
+			add(name)
+		}
 	}
 	for _, name := range fleet.Status.AppliedExtraPlugins {
 		add(name)
@@ -519,6 +525,35 @@ func pluginsOnOwnRoute(fleet *routingv1.ModelFleet) []fleetPlugin {
 		return cmp.Compare(btoi(a.name == pluginKeyAuth), btoi(b.name == pluginKeyAuth))
 	})
 	return plugins
+}
+
+// mayPassThrough: would a gateway.extraPlugins entry of this name be written?
+func (r *ModelFleetReconciler) mayPassThrough(name string) bool {
+	return !r.renderedPlugins()[name] && (slices.Contains(knownNames(), name) || r.Plugins.allowsExtra(name))
+}
+
+// hasRulesOn: is any rule that could be ours bound to this one of the fleet's Ingress names?
+func (r *ModelFleetReconciler) hasRulesOn(ctx context.Context, fleet *routingv1.ModelFleet, ref string) (bool, error) {
+	for _, ns := range distinctNamespaces(gatewayNamespace(fleet), fleet.Status.AppliedGatewayNamespace) {
+		for _, p := range r.pluginsOnOwnRoute(fleet) {
+			obj := &unstructured.Unstructured{}
+			obj.SetGroupVersionKind(wasmPluginGVK)
+			if err := r.reader().Get(ctx, types.NamespacedName{Namespace: ns, Name: p.name}, obj); err != nil {
+				if isAbsent(err) {
+					continue
+				}
+				return false, err
+			}
+			rules, _, err := unstructured.NestedSlice(obj.Object, "spec", "matchRules")
+			if err != nil {
+				return false, err
+			}
+			if slices.ContainsFunc(rules, func(item any) bool { return ruleBindsTo(item, ref) }) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func btoi(b bool) int {
@@ -540,7 +575,7 @@ func (r *ModelFleetReconciler) withdrawOwnRoute(ctx context.Context, fleet *rout
 		own := &fleetRender{fleet: fleet, gatewayNS: ns,
 			ingressRef:      fleet.Namespace + "/" + ingressName(fleet),
 			boundIngressRef: fleet.Namespace + "/" + boundIngressName(fleet)}
-		for _, p := range pluginsOnOwnRoute(fleet) {
+		for _, p := range r.pluginsOnOwnRoute(fleet) {
 			if err := r.upsertMatchRule(ctx, own, p, nil); err != nil && !isAbsent(err) {
 				errs = append(errs, fmt.Sprintf("%s in %s: %v", p.name, ns, err))
 			}

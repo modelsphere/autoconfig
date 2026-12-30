@@ -499,7 +499,8 @@ spec:
   明确告诉它别碰的网关的 consumer 列表。这个判定**只能在启动时做**:它们在任何 fleet
   出现之前就已经在跑了,没有哪个 CR 字段拦得住。
   唯一保留的是**删除**:以前由本装机写入过的 `APIConsumer`,删除时仍会从 `key-auth` 里撤掉它
-  自己那一条 key 并放行 finalizer,列表里其他内容一概不动。
+  自己那一条 key 并放行 finalizer,列表里其他内容一概不动。以前发布的名字路由
+  (`llm-name-*`)在它指向的 fleet 都离开自建路由之后撤掉,之前不动,免得提前断了调用方。
 - **两个参数显式传空值会启动失败**。空值多半是模板变量没渲染出来,按默认值理解就等于给了最宽的权限。
 - **中途缩小 `--managed-plugins`** 时,本装机以前写在 fleet **自建路由**上的规则会撤一次
   (`ai-proxy` 那条带上游 key)。依据是 `status.appliedBuiltinPlugins`;从没管过的插件不碰。
@@ -519,7 +520,8 @@ spec:
   覆盖了就还不回去。要么路由主人先删掉,要么 fleet 不配那个插件(断流防护用
   `streamGuard.disabled: true`)。
 - **`externalRoute` 不能指向 `llm-fleet-<name>` 这个名字**,那是本 controller 给自建 Ingress 用的;
-  撞名但不是它建的 Ingress,它不会删。
+  撞名但不是它建的 Ingress,它不会删;上面若有它写的规则,会报错并保留那些规则,
+  但不影响撤掉 fleet 在其他路由上的规则。
 - **同一个 modelName 可以挂多条外部路由**(每条一个 fleet);自建路由仍然一个 modelName 只能有一个。
 - **`key-auth` 归本装机管时,`externalRoute` 会被拒绝**。allow 名单若是我们写的,fleet 离开
   这条路由时就得撤掉它,而路由还活着 —— 那就成了开放路由。

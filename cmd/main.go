@@ -203,6 +203,14 @@ func runController(leaderElect bool, plugins controller.PluginPolicy) error {
 			}
 		}
 	} else if !consumerControllersWanted(plugins) {
+		// Name routes published before key-auth left the set.
+		if err := (&controller.ModelNameReconciler{
+			Client:       mgr.GetClient(),
+			Scheme:       mgr.GetScheme(),
+			WithdrawOnly: true,
+		}).SetupWithManager(mgr); err != nil {
+			return err
+		}
 		if served["APIConsumer"] {
 			// Deletion only: consumers programmed before key-auth left the set still hold our
 			// finalizer, and without this they never finish deleting and their keys keep working.
@@ -220,8 +228,8 @@ func runController(leaderElect bool, plugins controller.PluginPolicy) error {
 		// the opposite case - the kind is missing by accident - and restarting the pod when
 		// the platform happens to install an APIConsumer CRD would be a restart for nothing.
 		log.Print("key-auth is not in --managed-plugins: the APIConsumer reconciler only " +
-			"revokes the keys of deleted consumers it programmed earlier; skipping " +
-			"the gateway sweep, the key-auth watch and name routes. Caller authentication, its " +
+			"revokes the keys of deleted consumers it programmed earlier, and name routes are only " +
+			"taken down; skipping the gateway sweep and the key-auth watch. Caller authentication, its " +
 			"consumers and the model-name routes belong to whoever owns this gateway")
 	} else {
 		// Skipped - and this one does NOT self-correct, which is why it gets a watchdog.
