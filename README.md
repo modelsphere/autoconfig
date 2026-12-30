@@ -499,7 +499,8 @@ spec:
   明确告诉它别碰的网关的 consumer 列表。这个判定**只能在启动时做**:它们在任何 fleet
   出现之前就已经在跑了,没有哪个 CR 字段拦得住。
   唯一保留的是**删除**:以前由本装机写入过的 `APIConsumer`,删除时仍会从 `key-auth` 里撤掉它
-  自己那一条 key 并放行 finalizer,列表里其他内容一概不动。以前发布的名字路由
+  自己 Secret 里的 key 并放行 finalizer,列表里其他内容(包括主人加在同名下的 key)一概不动;
+  还在的 `APIConsumer` 会显示 `Programmed=False/NotManagedHere` —— 改它的 Secret 不再影响网关。以前发布的名字路由
   (`llm-name-*`)在它指向的 fleet 都离开自建路由之后撤掉,之前不动,免得提前断了调用方。
 - **两个参数显式传空值会启动失败**。空值多半是模板变量没渲染出来,按默认值理解就等于给了最宽的权限。
 - **中途缩小 `--managed-plugins`** 时,本装机以前写在 fleet **自建路由**上的规则会撤一次

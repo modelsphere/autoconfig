@@ -8,6 +8,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -369,27 +370,39 @@ func TestReleaseWakesTheWaitingFleet(t *testing.T) {
 	}
 }
 
-// key-auth recreated without our record: the consumer's own status and Secret decide.
-func TestRevokeWithoutTheRecord(t *testing.T) {
+// The consumer's Secret says which keys are its; the record on key-auth, or its own status, says
+// under which name to look.
+func TestRevokeTakesOutOnlyItsOwnKeys(t *testing.T) {
+	key, owner := any("Bearer sk-tenant-a"), any("Bearer owner")
 	for name, tc := range map[string]struct {
-		live []any
-		want []any // credentials left under the name; nil means no entry
-		held bool
+		recorded, noSecret bool
+		live, want         []any // credentials under the name; nil means no entry
+		held               bool
 	}{
-		"its key":             {[]any{"Bearer sk-tenant-a"}, nil, false},
-		"its key and another": {[]any{"Bearer sk-tenant-a", "Bearer owner"}, []any{"Bearer owner"}, false},
-		"not its key":         {[]any{"Bearer owner"}, []any{"Bearer owner"}, true},
+		"its key":                          {false, false, []any{key}, nil, false},
+		"its key and another":              {false, false, []any{key, owner}, []any{owner}, false},
+		"not its key":                      {false, false, []any{owner}, []any{owner}, true},
+		"no secret":                        {false, true, []any{key}, []any{key}, true},
+		"recorded: its key":                {true, false, []any{key}, nil, false},
+		"recorded: the owner added one":    {true, false, []any{key, owner}, []any{owner}, false},
+		"recorded: the owner replaced it":  {true, false, []any{owner}, []any{owner}, true},
+		"recorded: no secret to look into": {true, true, []any{key}, nil, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ka := wasmPlugin("key-auth")
+			if tc.recorded {
+				ka.SetAnnotations(map[string]string{managedConsumersAnnotation: "tenant-a"})
+			}
 			_ = unstructured.SetNestedSlice(ka.Object, []any{map[string]any{"name": "tenant-a", "credentials": tc.live}},
 				"spec", "defaultConfig", "consumers")
 			a := apiConsumer("tenant-a")
-			a.Status.AppliedGatewayNamespace, a.Status.ConsumerName = gw, "tenant-a"
 			controllerutil.AddFinalizer(a, consumerFinalizer)
-			sec := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: a.Namespace, Name: a.Spec.CredentialsSecretRef},
-				Data: map[string][]byte{"k": []byte("sk-tenant-a")}}
-			r, c := newConsumerReconciler(t, a, ka, sec)
+			objs := []client.Object{a, ka}
+			if !tc.noSecret {
+				objs = append(objs, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: a.Namespace,
+					Name: a.Spec.CredentialsSecretRef}, Data: map[string][]byte{"k": []byte("sk-tenant-a")}})
+			}
+			r, c := newConsumerReconciler(t, objs...)
 			r.RevokeOnly = true
 			if err := c.Delete(context.Background(), a); err != nil {
 				t.Fatal(err)
@@ -413,4 +426,55 @@ func TestRevokeWithoutTheRecord(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A rotation that never reaches the gateway must not look applied; what deletion needs stays.
+func TestUnmanagedConsumerIsNotProgrammed(t *testing.T) {
+	a := apiConsumer("tenant-a")
+	r, c := newConsumerReconciler(t, a, wasmPlugin("key-auth"))
+	r.RevokeOnly = true
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(a)}); err != nil {
+		t.Fatal(err)
+	}
+	st := consumerStatus(t, c, "tenant-a")
+	if cond := meta.FindStatusCondition(st.Conditions, condProgrammed); cond == nil || cond.Reason != "NotManagedHere" ||
+		cond.Status != metav1.ConditionFalse {
+		t.Errorf("Programmed = %+v", cond)
+	}
+	if st.AppliedGatewayNamespace != gw || st.ConsumerName != "tenant-a" {
+		t.Errorf("lost where it was programmed: %+v", st)
+	}
+}
+
+// Once withdrawn, a rule in a plugin this install gave up is the new owner's, even while the
+// fleet cannot sync for some other reason.
+func TestGivenUpPluginIsWithdrawnOnce(t *testing.T) {
+	f := withExtra(fleetFixture(), "not-allowed", `{"a":1}`)
+	f.Spec.Gateway.UpstreamAuthSecretRef = ""
+	f.Status.AppliedGatewayNamespace = gw
+	r, c := newFleetReconciler(t, readyRoutes(f, wasmPlugin("ai-backend-router"),
+		keyAuthPlugin(map[string]string{"ops": "sk-ops"}), wasmPlugin("ai-proxy", routeRule(ownRef)))...)
+	r.Plugins, _ = ParsePluginPolicy("ai-backend-router,key-auth", "none")
+	reconcileFleet(t, r)
+	wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "PluginError", "not-allowed")
+	wantRules(t, c, gw, "ai-proxy", ownRef, 0)
+	p := wasmPlugin("ai-proxy")
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(p), p); err != nil {
+		t.Fatal(err)
+	}
+	p.Object["spec"].(map[string]any)["matchRules"] = []any{routeRule(ownRef)}
+	update(t, c, p)
+	reconcileFleet(t, r)
+	wantRules(t, c, gw, "ai-proxy", ownRef, 1)
+}
+
+func TestStuckDeletionSaysWhy(t *testing.T) {
+	f := deleting(sharedGatewayFleet(extRoute))
+	f.Status.AppliedExternalRoutes = applied(gw, extRef, "ai-backend-router")
+	r, c := sharedGatewayReconciler(t, f, wasmPlugin("ai-backend-router", routeRule(extRef), routeRule(extRef)))
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: "llm-route", Name: "glm-5.3"}}); err == nil {
+		t.Error("teardown finished with two rules nobody can tell apart")
+	}
+	wantCond(t, c, condGatewaySynced, metav1.ConditionFalse, "WithdrawError", "has to remove the other")
 }

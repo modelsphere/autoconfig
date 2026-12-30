@@ -82,6 +82,11 @@ func (r *APIConsumerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	gwNS := consumerGatewayNamespace(&consumer)
 
 	if r.RevokeOnly && consumer.DeletionTimestamp.IsZero() {
+		// Said once per object: an earlier Programmed=True would have a rotated key look live.
+		r.setConsumerStatus(ctx, req.NamespacedName, metav1.ConditionFalse, "NotManagedHere",
+			"this install does not manage key-auth, so changes to this object or its Secret do not "+
+				"reach the gateway; a key programmed earlier is accepted there until this object is "+
+				"deleted or the gateway's owner removes it", 0, "", "")
 		return ctrl.Result{}, nil
 	}
 	if !consumer.DeletionTimestamp.IsZero() {
@@ -958,10 +963,9 @@ func (r *APIConsumerReconciler) writeConsumers(ctx context.Context, gwNS string,
 // revokeEntry takes one consumer's entry out of a key-auth this install does not manage, and
 // changes nothing else there: the list is not re-rendered, re-ordered or claimed.
 //
-// Only a name key-auth itself records as written by this controller. The record goes missing when
-// key-auth is recreated; for a consumer whose own status says it was programmed here, the keys in
-// its Secret then say which credentials under that name are its. If none are, that is reported:
-// the key may have been rotated since, or the entry may be the gateway owner's.
+// Under a name key-auth records as written by this controller, or that this object's own status
+// says it was programmed under - the record goes missing when key-auth is recreated - and there
+// only the keys in its Secret: the gateway's new owner may have put one of theirs under the name.
 func (r *APIConsumerReconciler) revokeEntry(ctx context.Context, gwNS string, c *routingv1.APIConsumer) error {
 	names := map[string]bool{consumerName(c): true}
 	if c.Status.AppliedGatewayNamespace == gwNS && c.Status.ConsumerName != "" {
@@ -994,34 +998,26 @@ func (r *APIConsumerReconciler) revokeEntry(ctx context.Context, gwNS string, c 
 		if err != nil {
 			return fmt.Errorf("read defaultConfig.consumers: %w", err)
 		}
-		ours := map[string]bool{}
+		recorded := map[string]bool{}
 		for n := range names {
 			if managed[n] {
-				ours[n] = true
+				recorded[n] = true
 				delete(managed, n)
+			} else if c.Status.AppliedGatewayNamespace != gwNS || n != c.Status.ConsumerName {
+				delete(names, n)
 			}
 		}
-		if len(ours) == 0 {
-			if c.Status.AppliedGatewayNamespace != gwNS || !names[c.Status.ConsumerName] {
-				return nil
-			}
-			next, changed, err := r.withoutKeysOf(ctx, c, live)
-			if err != nil || !changed {
-				return err
-			}
-			if err := unstructured.SetNestedSlice(obj.Object, next, "spec", "defaultConfig", "consumers"); err != nil {
-				return err
-			}
-			return r.Update(ctx, obj, client.FieldOwner(fieldManagerName))
+		if len(names) == 0 {
+			return nil
+		}
+		next, err := r.withoutKeysOf(ctx, c, live, names, recorded)
+		if err != nil {
+			return err
+		}
+		if sameRules(live, next) && len(recorded) == 0 {
+			return nil
 		}
 		if found {
-			next := make([]any, 0, len(live))
-			for _, item := range live {
-				m, _ := item.(map[string]any)
-				if name, _ := m["name"].(string); !ours[name] {
-					next = append(next, item)
-				}
-			}
 			if err := unstructured.SetNestedSlice(obj.Object, next, "spec", "defaultConfig", "consumers"); err != nil {
 				return err
 			}
@@ -1031,28 +1027,33 @@ func (r *APIConsumerReconciler) revokeEntry(ctx context.Context, gwNS string, c 
 	})
 }
 
-// withoutKeysOf: the live consumer list without this consumer's credentials under its name, and
-// whether that changed anything. No entry of that name means there is nothing to take out.
-func (r *APIConsumerReconciler) withoutKeysOf(ctx context.Context, c *routingv1.APIConsumer, live []any) ([]any, bool, error) {
-	var mine map[string]bool
-	changed := false
+// withoutKeysOf: the live consumer list without this consumer's credentials under those names.
+//
+// If its Secret is gone there is nothing to compare with: an entry on record as this
+// controller's then goes whole, since deleting the object has to revoke the key, and one that is
+// not is reported. So is an entry holding none of its keys: it is the owner's, or the key was
+// rotated in the Secret after this install stopped writing it to the gateway.
+func (r *APIConsumerReconciler) withoutKeysOf(ctx context.Context, c *routingv1.APIConsumer, live []any,
+	names, recorded map[string]bool) ([]any, error) {
+	keys, keysErr := r.readCredentials(ctx, c)
+	mine := map[string]bool{}
+	for _, k := range keys {
+		mine[strings.TrimPrefix(k, bearerPrefixValue)] = true
+	}
 	next := make([]any, 0, len(live))
 	for _, item := range live {
 		m, _ := item.(map[string]any)
-		if name, _ := m["name"].(string); name != c.Status.ConsumerName {
+		name, _ := m["name"].(string)
+		if !names[name] {
 			next = append(next, item)
 			continue
 		}
-		if mine == nil {
-			keys, err := r.readCredentials(ctx, c)
-			if err != nil {
-				return nil, false, fmt.Errorf("key-auth has consumer %q with no record of who wrote it, "+
-					"and this object's keys cannot be read to compare: %w", c.Status.ConsumerName, err)
+		if keysErr != nil {
+			if recorded[name] && apierrors.IsNotFound(keysErr) {
+				continue
 			}
-			mine = map[string]bool{}
-			for _, k := range keys {
-				mine[strings.TrimPrefix(k, bearerPrefixValue)] = true
-			}
+			return nil, fmt.Errorf("cannot tell which credentials of key-auth consumer %q are this "+
+				"object's: %w", name, keysErr)
 		}
 		creds, _, _ := unstructured.NestedSlice(m, "credentials")
 		left := slices.DeleteFunc(slices.Clone(creds), func(v any) bool {
@@ -1060,18 +1061,17 @@ func (r *APIConsumerReconciler) withoutKeysOf(ctx context.Context, c *routingv1.
 			return mine[strings.TrimPrefix(s, bearerPrefixValue)]
 		})
 		if len(left) == len(creds) {
-			return nil, false, fmt.Errorf("key-auth has consumer %q with no record of who wrote it, and "+
-				"none of its credentials are in this object's Secret; if it is this consumer's, remove "+
-				"it there by hand", c.Status.ConsumerName)
+			return nil, fmt.Errorf("none of the credentials of key-auth consumer %q are in this "+
+				"object's Secret; if an earlier key of this consumer is among them, remove it there "+
+				"by hand", name)
 		}
-		changed = true
 		if len(left) > 0 {
 			m = maps.Clone(m)
 			m["credentials"] = left
 			next = append(next, m)
 		}
 	}
-	return next, changed, nil
+	return next, nil
 }
 
 // readCredentials reads every value in the consumer's Secret. All of them are accepted, which

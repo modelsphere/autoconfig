@@ -219,6 +219,9 @@ type fleetRender struct {
 	uncovered []string
 	// appliedExtras: the extraPlugins keys written this round, for status.
 	appliedExtras []string
+	// droppedBuiltins: the no longer managed plugins whose rule this round took off the fleet's
+	// own route. From then on a rule there is somebody else's.
+	droppedBuiltins []string
 	// guardActive / guardReason / guardMsg: did the repetition guard end up running on this
 	// route, and if not, why. Carried out of applyPluginRules so the condition can say it in
 	// a form an alert rule matches - the absent case especially, which used to be the one
@@ -268,6 +271,8 @@ func (r *ModelFleetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			// The plugin rules live in another namespace, in objects we do not own, so they
 			// have to be withdrawn by hand before we let the object go.
 			if err := r.cleanupPluginRules(ctx, &fleet); err != nil {
+				r.setFleetStatus(ctx, req.NamespacedName, nil, condGatewaySynced, metav1.ConditionFalse,
+					"WithdrawError", err.Error())
 				return ctrl.Result{}, err
 			}
 			if err := r.patchFinalizer(ctx, &fleet, false); err != nil {
@@ -1668,7 +1673,7 @@ func (r *ModelFleetReconciler) setFleetStatus(ctx context.Context, nn types.Name
 		}
 		// In every round, before any condition is set: conditions without this record are how a
 		// fleet from an older version is recognised.
-		st.AppliedBuiltinPlugins = r.appliedBuiltins(st, syncStatus == metav1.ConditionTrue)
+		st.AppliedBuiltinPlugins = r.appliedBuiltins(st, rend, syncStatus == metav1.ConditionTrue)
 		if rend != nil {
 			st.ModelName = rend.modelName
 			st.DefaultMember = rend.defaultMember

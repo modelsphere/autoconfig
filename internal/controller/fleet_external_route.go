@@ -389,7 +389,9 @@ func (r *ModelFleetReconciler) withdrawUnmanaged(ctx context.Context, rend *flee
 		}
 		if err := r.upsertMatchRule(ctx, rend, p, nil); err != nil && !isAbsent(err) {
 			errs = append(errs, fmt.Sprintf("%s: withdraw, no longer managed: %v", p.name, err))
+			continue
 		}
+		rend.droppedBuiltins = append(rend.droppedBuiltins, p.name)
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("%s", strings.Join(errs, "; "))
@@ -407,12 +409,14 @@ func recordedBuiltins(st *routingv1.ModelFleetStatus) []string {
 	return st.AppliedBuiltinPlugins
 }
 
-// appliedBuiltins: the record after this round. A failed round may have written some rules and
-// withdrawn none, so it only ever adds.
-func (r *ModelFleetReconciler) appliedBuiltins(st *routingv1.ModelFleetStatus, synced bool) []string {
+// appliedBuiltins: the record after this round. A failed round may have written some rules, so it
+// adds what is managed and drops only what it is known to have withdrawn.
+func (r *ModelFleetReconciler) appliedBuiltins(st *routingv1.ModelFleetStatus, rend *fleetRender, synced bool) []string {
 	var out []string
 	if !synced {
-		out = slices.Clone(recordedBuiltins(st))
+		out = slices.DeleteFunc(slices.Clone(recordedBuiltins(st)), func(name string) bool {
+			return rend != nil && slices.Contains(rend.droppedBuiltins, name)
+		})
 	}
 	for _, p := range r.Plugins.builtins() {
 		out = append(out, p.name)
